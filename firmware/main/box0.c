@@ -9,12 +9,14 @@
 #include <stdint.h>
 #include <string.h>
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "nimble/nimble_opt.h"
 #include "host/ble_sm.h"
 #include "freertos/FreeRTOS.h"
@@ -29,6 +31,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include "box0_protocol.h"
 #include "box0_audio.h"
+#include "box0_power.h"
 #include "box0_ui.h"
 
 #define WIDTH 240
@@ -74,6 +77,8 @@ static uint8_t last_packet[20] = {1, 0, STATE_OFFLINE, 255, 255, 255, 255, 255};
 static atomic_uint reminder_id;
 static atomic_uint read_reminder_id;
 static atomic_uchar event_button;
+/* 记录当前 BLE 链路阶段，供顶部状态栏区分未连接、配对中和已连接。 */
+static atomic_uchar link_phase;
 /* 长按反馈只显示两秒，不改变页面或标记提醒已读。 */
 /* 记录当前 BLE 连接是否完成过认证，避免失败的配对尝试覆盖 Codex 页面状态。 */
 static atomic_uchar link_session_authenticated;
@@ -91,15 +96,15 @@ static box0_receiver_t receiver;
 /* 按设备接线初始化电源、SPI、ST7789 和背光。 */
 static void init_display(void)
 {
-    gpio_config_t power = {.pin_bit_mask = (1ULL << 2) | (1ULL << 14) | (1ULL << 42) | (1ULL << 47), .mode = GPIO_MODE_OUTPUT};
+    gpio_config_t power = {.pin_bit_mask = (1ULL << 2) | (1ULL << 14) | (1ULL << 42), .mode = GPIO_MODE_OUTPUT};
     ESP_ERROR_CHECK(gpio_config(&power));
     ESP_ERROR_CHECK(gpio_set_level(2, 1));
-    /* 板级 CODEC_PWR_PIN=14；静音调试固件保持 codec 断电，不初始化 I2S/I2C 音频。
+    /* 板级 CODEC_PWR_PIN=14；该轨同时给电池分压供电，原厂固件长期保持为高。
+     * 音频仍不初始化 I2S/I2C、功放不使能，调试禁声锁保持不变。
      * 原板参考：main/boards/alientek/atk-dnesp32s3-box0/config.h。
-     * 音频功能实现并通过独立验收前，不得在此开启 codec 电源。
      */
-    ESP_ERROR_CHECK(gpio_set_level(14, 0));
-    ESP_ERROR_CHECK(gpio_set_level(47, 1));
+    ESP_ERROR_CHECK(gpio_set_level(14, 1));
+    /* CHG_CTRL (GPIO47) 由 box0_power 保持高阻，和原厂固件一致，避免干扰充电。 */
     ESP_ERROR_CHECK(gpio_set_level(42, 0));
     spi_bus_config_t bus = {.mosi_io_num = 40, .miso_io_num = -1, .sclk_io_num = 39,
                             .quadwp_io_num = -1, .quadhd_io_num = -1,
@@ -166,6 +171,8 @@ static void display_task(void *unused)
         box0_ui_update((uint8_t)state.state, state.quota, state.tokens,
                        state.reminder_id, state.session_id, windows, provenance,
                        (const uint8_t (*)[426])captions, atomic_load(&reminder_read), tick++);
+        box0_ui_set_link(atomic_load(&link_phase));
+        box0_ui_set_power(box0_power_level(), box0_power_charging());
         uint8_t pairing = atomic_load(&pairing_visible);
         box0_ui_show_pairing(pairing != 0, atomic_load(&pairing_passkey));
         unsigned feedback_frames = atomic_load(&mute_feedback_frames);
@@ -297,6 +304,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         quota_message_length = 0;
         if (event->connect.status != 0) advertise();
         else {
+            atomic_store(&link_phase, 1);
             ESP_LOGI(TAG, "BLE connected; requesting authenticated encryption");
             int security_result = ble_gap_security_initiate(event->connect.conn_handle);
             if (security_result != 0 && security_result != BLE_HS_EALREADY) {
@@ -306,6 +314,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
         bool was_authenticated = atomic_load(&link_session_authenticated);
+        atomic_store(&link_phase, 0);
         atomic_store(&link_authenticated, false);
         atomic_store(&link_session_authenticated, false);
         atomic_store(&pairing_visible, false);
@@ -339,7 +348,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "security status=%d encrypted=%u authenticated=%u", event->enc_change.status,
                  (unsigned)descriptor.sec_state.encrypted, (unsigned)descriptor.sec_state.authenticated);
         atomic_store(&link_authenticated, valid);
-        if (valid) atomic_store(&link_session_authenticated, true);
+        if (valid) {
+            atomic_store(&link_session_authenticated, true);
+            atomic_store(&link_phase, 2);
+        } else {
+            atomic_store(&link_phase, 0);
+        }
         atomic_store(&pairing_visible, false);
         atomic_store(&pairing_passkey, 0);
         if (!valid) ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_AUTH_FAIL);
@@ -394,6 +408,24 @@ static void ble_task(void *unused)
     nimble_port_freertos_deinit();
 }
 
+/* 长按 M 关机：电池供电时拉低 SYS_POW 锁存；USB 供电兜底进入深睡。 */
+static void power_off(void)
+{
+    ESP_LOGI(TAG, "power off");
+    /* 先灭背光，避免断电瞬间残留画面。 */
+    gpio_set_level(GPIO_NUM_42, 0);
+    gpio_set_level(GPIO_NUM_2, 0);
+    vTaskDelay(pdMS_TO_TICKS(900));
+    gpio_set_level(GPIO_NUM_2, 0);
+    vTaskDelay(pdMS_TO_TICKS(300));
+    /* USB 供电时锁存无法断掉整机，进入深睡；M 键高有效，按下唤醒。 */
+    ESP_LOGI(TAG, "still powered, entering deep sleep");
+    rtc_gpio_pulldown_en(GPIO_NUM_4);
+    rtc_gpio_pullup_dis(GPIO_NUM_4);
+    esp_sleep_enable_ext1_wakeup_io(1ULL << 4, ESP_EXT1_WAKEUP_ANY_HIGH);
+    esp_deep_sleep_start();
+}
+
 /* 三键去抖后执行本机翻页或提醒已读，同时保留 BLE 按键通知。 */
 static void button_task(void *unused)
 {
@@ -402,10 +434,16 @@ static void button_task(void *unused)
     unsigned samples[3] = {0, 0, 0};
     TickType_t middle_pressed_at = 0;
     bool middle_long_used = false;
+    bool middle_power_used = false;
     gpio_config_t low = {.pin_bit_mask = (1ULL << 3) | (1ULL << 0), .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
     gpio_config_t high = {.pin_bit_mask = (1ULL << 4), .mode = GPIO_MODE_INPUT, .pull_down_en = GPIO_PULLDOWN_ENABLE};
     ESP_ERROR_CHECK(gpio_config(&low));
     ESP_ERROR_CHECK(gpio_config(&high));
+    /* 若任务启动时 M 已被按住（例如用它开机），忽略本次长按，松开后重新计时。 */
+    bool middle_started_pressed = gpio_get_level(GPIO_NUM_4) == 1;
+    stable[1] = middle_started_pressed;
+    middle_long_used = middle_started_pressed;
+    middle_power_used = middle_started_pressed;
     for (;;) {
         for (unsigned i = 0; i < 3; ++i) {
             bool pressed = gpio_get_level(pins[i]) == (i == 1 ? 1 : 0);
@@ -416,6 +454,7 @@ static void button_task(void *unused)
                 if (i == 1 && pressed) {
                     middle_pressed_at = xTaskGetTickCount();
                     middle_long_used = false;
+                    middle_power_used = false;
                 }
                 /* 中键短按延迟到释放，防止长按同时执行已读或进入页面。 */
                 if ((pressed && i != 1) || (!pressed && i == 1 && !middle_long_used)) {
@@ -443,6 +482,15 @@ static void button_task(void *unused)
                 atomic_store(&mute_feedback_frames, 8);
                 middle_long_used = true;
             }
+            if (i == 1 && pressed && stable[i] && !middle_power_used
+                && xTaskGetTickCount() - middle_pressed_at >= pdMS_TO_TICKS(3000)) {
+                middle_power_used = true;
+                middle_long_used = true;
+                atomic_store(&mute_feedback, 4);
+                atomic_store(&mute_feedback_frames, 4);
+                vTaskDelay(pdMS_TO_TICKS(800));
+                power_off();
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -462,6 +510,7 @@ void app_main(void)
     if (!state_queue || !quota_queue || !provenance_queue) abort();
     init_display();
     box0_ui_init(panel_io, panel);
+    box0_power_init();
     box0_audio_init();
     if (xTaskCreate(display_task, "box0_display", 4096, NULL, 5, NULL) != pdPASS) abort();
     ESP_ERROR_CHECK(nimble_port_init());

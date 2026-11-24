@@ -19,6 +19,12 @@ void box0_ui_update(uint8_t state, uint8_t quota, uint32_t tokens,
                     const uint8_t captions[2][426], bool reminder_read,
                     unsigned tick);
 
+/* Update the top-left Bluetooth icon and label: 0 lost, 1 pairing, 2 linked. */
+void box0_ui_set_link(uint8_t phase);
+
+/* Update the top-right battery gauge; level -1 means the gauge is unknown. */
+void box0_ui_set_power(int level, bool charging);
+
 /* Show the temporary pairing screen and animate its passkey. */
 void box0_ui_show_pairing(bool visible, uint32_t passkey);
 

@@ -13,10 +13,12 @@
 
 #define UI_WIDTH 240
 #define UI_HEIGHT 240
+#define STATUS_BAR_HEIGHT 26
 #define CAPTION_WIDTH 208
 #define CAPTION_HEIGHT 16
 #define CAPTION_PIXELS (CAPTION_WIDTH * CAPTION_HEIGHT)
 #define MOTION_MS 220
+#define PAGE_DOTS_Y 231
 
 /* Keep each animated label's resting position stable between model updates. */
 typedef struct {
@@ -74,8 +76,16 @@ typedef struct {
     lv_obj_t *screen[4];
     lv_obj_t *indicator[3][3];
     indicator_motion_t indicator_motion[3][3];
-    lv_obj_t *status_title;
+    lv_obj_t *topbar;
+    lv_obj_t *link_label;
+    lv_obj_t *bt_segments[3];
+    lv_obj_t *battery_body;
+    lv_obj_t *battery_fill;
+    lv_obj_t *battery_nub;
+    lv_obj_t *battery_percent;
+    lv_obj_t *battery_bolt;
     lv_obj_t *status_value;
+    lv_obj_t *status_hint;
     lv_obj_t *face_ring;
     lv_obj_t *face;
     lv_obj_t *left_eye;
@@ -83,6 +93,7 @@ typedef struct {
     lv_obj_t *mouth;
     lv_obj_t *usage_window;
     lv_obj_t *usage_title;
+    lv_obj_t *usage_icon[3];
     lv_obj_t *usage_percent;
     lv_obj_t *usage_bar;
     lv_obj_t *token_label;
@@ -91,11 +102,15 @@ typedef struct {
     lv_obj_t *source_value;
     lv_obj_t *reminder_title;
     lv_obj_t *reminder_header;
+    lv_obj_t *reminder_icon_ring;
+    lv_obj_t *reminder_icon_bar;
+    lv_obj_t *reminder_icon_dot;
     lv_obj_t *reminder_body;
     lv_obj_t *reminder_read;
     lv_obj_t *reminder_card;
     lv_obj_t *pairing_passkey;
     label_motion_t status_value_motion;
+    label_motion_t status_hint_motion;
     label_motion_t window_motion;
     label_motion_t percent_motion;
     label_motion_t token_value_motion;
@@ -113,6 +128,9 @@ typedef struct {
     lv_obj_t *feedback_label;
     uint8_t page;
     uint8_t state;
+    uint8_t link_phase;
+    int battery_level;
+    bool battery_charging;
     uint8_t last_quota;
     uint32_t last_tokens;
     uint32_t last_reminder_id;
@@ -130,7 +148,14 @@ static const uint16_t state_colors[8] = {
 static const char *const state_titles[8] = {
     "离线", "空闲", "工作中", "需要输入", "本轮完成", "已中断", "未确认", "需要批准"
 };
+/* A short second line explains what the user can expect in the current state. */
+static const char *const state_hints[8] = {
+    "等待蓝牙连接", "等待新任务", "Codex 正在处理", "请在电脑上回答",
+    "本轮任务已完成", "本轮任务已中断", "暂无有效状态", "请在电脑上批准"
+};
 static const char *const window_names[3] = {"独立额度", "主额度", "次额度"};
+static const char *const link_titles[3] = {"未连接", "配对中", "已连接"};
+static const uint16_t link_colors[3] = {0x7bef, 0xfd20, 0x07e0};
 
 /* Convert a code point to the index of its generated 16×20 bitmap. */
 static int glyph_index(uint32_t codepoint)
@@ -301,7 +326,7 @@ static void make_indicators(lv_obj_t *screen, lv_obj_t *indicators[3])
         indicators[i] = lv_obj_create(screen);
         lv_obj_remove_style_all(indicators[i]);
         lv_obj_set_size(indicators[i], 7, 5);
-        lv_obj_set_pos(indicators[i], 99 + (int)i * 18, 227);
+        lv_obj_set_pos(indicators[i], 99 + (int)i * 18, PAGE_DOTS_Y);
         lv_obj_set_style_radius(indicators[i], LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(indicators[i], ui_color(0x6b4d), 0);
         lv_obj_set_style_bg_opa(indicators[i], LV_OPA_COVER, 0);
@@ -443,12 +468,83 @@ static lv_obj_t *make_card(lv_obj_t *parent, int x, int y, int width, int height
     return card;
 }
 
+/* Bluetooth rune and charging bolt are polylines; the arrays must stay alive. */
+static const lv_point_precise_t bt_stem_points[] = {{8, 2}, {8, 18}};
+static const lv_point_precise_t bt_upper_points[] = {{8, 2}, {14, 7}, {2, 14}};
+static const lv_point_precise_t bt_lower_points[] = {{2, 7}, {14, 14}, {8, 18}};
+static const lv_point_precise_t bolt_points[] = {{7, 0}, {2, 6}, {5, 6}, {3, 12}};
+
+/* Create a polyline icon with the shared two-pixel HUD stroke. */
+static lv_obj_t *make_line(lv_obj_t *parent, const lv_point_precise_t *points,
+                           uint32_t count, uint16_t ink, int width, int height)
+{
+    lv_obj_t *line = lv_line_create(parent);
+    lv_obj_remove_style_all(line);
+    lv_line_set_points(line, points, count);
+    lv_obj_set_size(line, width, height);
+    lv_obj_set_style_line_width(line, 2, 0);
+    lv_obj_set_style_line_color(line, ui_color(ink), 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    return line;
+}
+
+/* Small filled rectangle used for badges, battery cells, and the price bars. */
+static lv_obj_t *make_rect(lv_obj_t *parent, int x, int y, int width, int height,
+                           uint16_t ink, int radius)
+{
+    lv_obj_t *rect = lv_obj_create(parent);
+    lv_obj_remove_style_all(rect);
+    lv_obj_set_pos(rect, x, y);
+    lv_obj_set_size(rect, width, height);
+    lv_obj_set_style_radius(rect, radius, 0);
+    lv_obj_set_style_bg_color(rect, ui_color(ink), 0);
+    lv_obj_set_style_bg_opa(rect, LV_OPA_COVER, 0);
+    return rect;
+}
+
+/* The status bar lives on the top layer so it stays visible on every page. */
+static void create_status_bar(void)
+{
+    ui.topbar = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(ui.topbar);
+    lv_obj_set_pos(ui.topbar, 0, 0);
+    lv_obj_set_size(ui.topbar, UI_WIDTH, STATUS_BAR_HEIGHT);
+    lv_obj_set_style_bg_color(ui.topbar, ui_color(0x0865), 0);
+    lv_obj_set_style_bg_opa(ui.topbar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(ui.topbar, ui_color(0x2965), 0);
+    lv_obj_set_style_border_width(ui.topbar, 1, 0);
+    lv_obj_set_style_border_side(ui.topbar, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_scrollable(ui.topbar, false);
+
+    ui.bt_segments[0] = make_line(ui.topbar, bt_stem_points, 2, link_colors[0], 16, 20);
+    ui.bt_segments[1] = make_line(ui.topbar, bt_upper_points, 3, link_colors[0], 16, 20);
+    ui.bt_segments[2] = make_line(ui.topbar, bt_lower_points, 3, link_colors[0], 16, 20);
+    for (unsigned i = 0; i < 3; ++i) lv_obj_set_pos(ui.bt_segments[i], 6, 3);
+    ui.link_label = make_label(ui.topbar, link_titles[0], 26, 2, 82, link_colors[0]);
+    lv_obj_set_style_text_align(ui.link_label, LV_TEXT_ALIGN_LEFT, 0);
+
+    ui.battery_percent = make_label(ui.topbar, "--", 128, 2, 72, 0x7bef);
+    lv_obj_set_style_text_align(ui.battery_percent, LV_TEXT_ALIGN_RIGHT, 0);
+    ui.battery_body = lv_obj_create(ui.topbar);
+    lv_obj_remove_style_all(ui.battery_body);
+    lv_obj_set_pos(ui.battery_body, 204, 7);
+    lv_obj_set_size(ui.battery_body, 25, 12);
+    lv_obj_set_style_border_color(ui.battery_body, ui_color(0x7bef), 0);
+    lv_obj_set_style_border_width(ui.battery_body, 2, 0);
+    lv_obj_set_style_radius(ui.battery_body, 2, 0);
+    ui.battery_fill = make_rect(ui.battery_body, 2, 2, 0, 8, 0x7bef, 1);
+    ui.battery_nub = make_rect(ui.topbar, 230, 10, 3, 6, 0x7bef, 1);
+    ui.battery_bolt = make_line(ui.topbar, bolt_points, 4, 0xffe0, 14, 14);
+    lv_obj_set_pos(ui.battery_bolt, 212, 7);
+    lv_obj_set_hidden(ui.battery_bolt, true);
+}
+
 /* Create a subtle animated halo around the status avatar. */
 static void halo_size_exec(void *var, int32_t value)
 {
     lv_obj_t *halo = var;
     lv_obj_set_size(halo, value, value);
-    lv_obj_set_pos(halo, (UI_WIDTH - value) / 2, 48 + (140 - value) / 2);
+    lv_obj_set_pos(halo, (UI_WIDTH - value) / 2, 96 - value / 2);
 }
 
 /* Apply one frame of the avatar's eye-height transition. */
@@ -488,10 +584,10 @@ static void mouth_shape_exec(void *var, int32_t value)
 static void animate_mouth(uint8_t state)
 {
     shape_motion_t *motion = &ui.mouth_motion;
-    int16_t x = 109, y = 132, width = 22, height = 4;
-    if (state == 4) { x = 106; y = 130; width = 28; height = 7; }
-    else if (state == 3 || state == 7) { x = 116; y = 130; width = 8; height = 9; }
-    else if (state == 5) { x = 112; y = 134; width = 16; height = 3; }
+    int16_t x = 107, y = 110, width = 26, height = 4;
+    if (state == 4) { x = 103; y = 108; width = 34; height = 7; }
+    else if (state == 3 || state == 7) { x = 116; y = 108; width = 8; height = 9; }
+    else if (state == 5) { x = 111; y = 112; width = 18; height = 3; }
     if (lv_obj_get_x(motion->object) == x && lv_obj_get_y(motion->object) == y
         && lv_obj_get_width(motion->object) == width && lv_obj_get_height(motion->object) == height) return;
     lv_anim_delete(motion, mouth_shape_exec);
@@ -545,11 +641,11 @@ static void create_screens(void)
         make_indicators(ui.screen[page], ui.indicator[page]);
     }
 
-    ui.status_title = make_label(ui.screen[0], "状态", 84, 14, 72, cyan);
+    /* Status page: a compact avatar, one state line, and a quiet explanation. */
     ui.face_ring = lv_obj_create(ui.screen[0]);
     lv_obj_remove_style_all(ui.face_ring);
-    lv_obj_set_size(ui.face_ring, 140, 140);
-    lv_obj_set_pos(ui.face_ring, 50, 48);
+    lv_obj_set_size(ui.face_ring, 128, 128);
+    lv_obj_set_pos(ui.face_ring, 56, 32);
     lv_obj_set_style_radius(ui.face_ring, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(ui.face_ring, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(ui.face_ring, ui_color(cyan), 0);
@@ -557,8 +653,8 @@ static void create_screens(void)
 
     ui.face = lv_obj_create(ui.screen[0]);
     lv_obj_remove_style_all(ui.face);
-    lv_obj_set_size(ui.face, 126, 126);
-    lv_obj_set_pos(ui.face, 57, 55);
+    lv_obj_set_size(ui.face, 116, 116);
+    lv_obj_set_pos(ui.face, 62, 38);
     lv_obj_set_style_radius(ui.face, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(ui.face, ui_color(0x10a5), 0);
     lv_obj_set_style_bg_opa(ui.face, LV_OPA_COVER, 0);
@@ -575,65 +671,84 @@ static void create_screens(void)
         lv_obj_set_style_bg_opa(face_parts[i], LV_OPA_COVER, 0);
         lv_obj_set_style_radius(face_parts[i], LV_RADIUS_CIRCLE, 0);
     }
-    lv_obj_set_pos(ui.left_eye, 89, 94);
-    lv_obj_set_size(ui.left_eye, 11, 26);
-    lv_obj_set_pos(ui.right_eye, 140, 94);
-    lv_obj_set_size(ui.right_eye, 11, 26);
-    lv_obj_set_pos(ui.mouth, 109, 132);
-    lv_obj_set_size(ui.mouth, 22, 4);
+    lv_obj_set_pos(ui.left_eye, 92, 76);
+    lv_obj_set_size(ui.left_eye, 10, 24);
+    lv_obj_set_pos(ui.right_eye, 138, 76);
+    lv_obj_set_size(ui.right_eye, 10, 24);
+    lv_obj_set_pos(ui.mouth, 107, 110);
+    lv_obj_set_size(ui.mouth, 26, 4);
     ui.mouth_motion.object = ui.mouth;
     ui.captions[0].images[0] = lv_image_create(ui.screen[0]);
-    lv_obj_set_pos(ui.captions[0].images[0], 16, 204);
+    lv_obj_set_pos(ui.captions[0].images[0], 16, 210);
     lv_obj_set_size(ui.captions[0].images[0], CAPTION_WIDTH, CAPTION_HEIGHT);
     lv_obj_set_hidden(ui.captions[0].images[0], true);
     ui.captions[0].images[1] = lv_image_create(ui.screen[2]);
-    lv_obj_set_pos(ui.captions[0].images[1], 16, 34);
+    lv_obj_set_pos(ui.captions[0].images[1], 16, 50);
     lv_obj_set_size(ui.captions[0].images[1], CAPTION_WIDTH, CAPTION_HEIGHT);
     lv_obj_set_hidden(ui.captions[0].images[1], true);
     ui.captions[0].image_count = 2;
-    ui.status_value = make_label(ui.screen[0], "离线", 40, 182, 160, cyan);
-    ui.status_value_motion = (label_motion_t){ui.status_value, 182, 8};
+    ui.status_value = make_label(ui.screen[0], "离线", 24, 164, 192, cyan);
+    ui.status_hint = make_label(ui.screen[0], state_hints[0], 16, 186, 208, 0x7bef);
+    ui.status_value_motion = (label_motion_t){ui.status_value, 164, 8};
+    ui.status_hint_motion = (label_motion_t){ui.status_hint, 186, 6};
 
-    ui.usage_title = make_label(ui.screen[1], "用量", 84, 12, 72, cyan);
-    ui.usage_window = make_label(ui.screen[1], "独立额度", 40, 40, 160, cyan);
-    ui.usage_percent = make_label(ui.screen[1], "--", 72, 66, 96, cyan);
+    /* Usage page: title, rotating window, large quota bar, token, provenance. */
+    ui.usage_title = make_label(ui.screen[1], "账户额度", 72, 28, 96, cyan);
+    for (unsigned i = 0; i < 3; ++i)
+        ui.usage_icon[i] = make_rect(ui.screen[1], 24 + (int)i * 7, 40 - (int)i * 4,
+                                     5, 8 + (int)i * 4, cyan, 1);
+    ui.usage_window = make_label(ui.screen[1], "独立额度", 40, 52, 160, cyan);
+    ui.usage_percent = make_label(ui.screen[1], "--", 72, 72, 96, cyan);
     ui.usage_bar = lv_bar_create(ui.screen[1]);
-    lv_obj_set_pos(ui.usage_bar, 16, 100);
-    lv_obj_set_size(ui.usage_bar, 208, 32);
+    lv_obj_set_pos(ui.usage_bar, 16, 96);
+    lv_obj_set_size(ui.usage_bar, 208, 26);
     lv_bar_set_range(ui.usage_bar, 0, 100);
     lv_bar_set_value(ui.usage_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(ui.usage_bar, ui_color(0x10a5), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ui.usage_bar, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_color(ui.usage_bar, ui_color(cyan), LV_PART_MAIN);
     lv_obj_set_style_border_width(ui.usage_bar, 2, LV_PART_MAIN);
-    lv_obj_set_style_radius(ui.usage_bar, 7, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui.usage_bar, 6, LV_PART_MAIN);
     lv_obj_set_style_bg_color(ui.usage_bar, ui_color(cyan), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(ui.usage_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(ui.usage_bar, 5, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(ui.usage_bar, 4, LV_PART_INDICATOR);
     lv_obj_set_style_anim_time(ui.usage_bar, 420, 0);
-    ui.token_label = make_label(ui.screen[1], "今日本机Token", 32, 142, 176, cyan);
-    ui.token_value = make_label(ui.screen[1], "--", 64, 166, 112, cyan);
-    ui.source_label = make_label(ui.screen[1], "日期", 28, 194, 48, cyan);
-    ui.source_value = make_label(ui.screen[1], "--", 76, 194, 136, cyan);
-    ui.window_motion = (label_motion_t){ui.usage_window, 40, 8};
-    ui.percent_motion = (label_motion_t){ui.usage_percent, 66, 8};
-    ui.token_value_motion = (label_motion_t){ui.token_value, 166, 8};
-    ui.source_label_motion = (label_motion_t){ui.source_label, 194, 6};
-    ui.source_value_motion = (label_motion_t){ui.source_value, 194, 6};
+    ui.token_label = make_label(ui.screen[1], "今日本机Token", 32, 128, 176, cyan);
+    ui.token_value = make_label(ui.screen[1], "--", 64, 150, 112, cyan);
+    make_rect(ui.screen[1], 16, 180, 208, 1, 0x2965, 0);
+    ui.source_label = make_label(ui.screen[1], "日期", 24, 190, 52, cyan);
+    ui.source_value = make_label(ui.screen[1], "--", 76, 190, 140, cyan);
+    ui.window_motion = (label_motion_t){ui.usage_window, 52, 8};
+    ui.percent_motion = (label_motion_t){ui.usage_percent, 72, 8};
+    ui.token_value_motion = (label_motion_t){ui.token_value, 150, 8};
+    ui.source_label_motion = (label_motion_t){ui.source_label, 190, 6};
+    ui.source_value_motion = (label_motion_t){ui.source_value, 190, 6};
     ui.quota_number.label = ui.usage_percent;
     ui.token_number.label = ui.token_value;
     ui.token_number.text_motion = &ui.token_value_motion;
 
-    ui.reminder_header = make_label(ui.screen[2], "提醒", 84, 14, 72, cyan);
-    ui.reminder_card = make_card(ui.screen[2], 16, 58, 208, 118, cyan);
-    ui.reminder_title = make_label(ui.reminder_card, "暂无待处理", 8, 18, 188, cyan);
-    ui.reminder_body = make_label(ui.reminder_card, "", 8, 51, 188, cyan);
-    ui.reminder_read = make_label(ui.screen[2], "", 40, 188, 160, cyan);
-    ui.reminder_title_motion = (label_motion_t){ui.reminder_title, 18, 9};
-    ui.reminder_body_motion = (label_motion_t){ui.reminder_body, 51, 9};
-    ui.reminder_read_motion = (label_motion_t){ui.reminder_read, 188, 7};
+    /* Reminder page: an alert card, matching question caption, and read badge. */
+    ui.reminder_header = make_label(ui.screen[2], "提醒", 88, 28, 64, cyan);
+    ui.reminder_card = make_card(ui.screen[2], 16, 72, 208, 112, cyan);
+    ui.reminder_icon_ring = lv_obj_create(ui.reminder_card);
+    lv_obj_remove_style_all(ui.reminder_icon_ring);
+    lv_obj_set_pos(ui.reminder_icon_ring, 12, 12);
+    lv_obj_set_size(ui.reminder_icon_ring, 22, 22);
+    lv_obj_set_style_radius(ui.reminder_icon_ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_color(ui.reminder_icon_ring, ui_color(cyan), 0);
+    lv_obj_set_style_border_width(ui.reminder_icon_ring, 2, 0);
+    ui.reminder_icon_bar = make_rect(ui.reminder_card, 22, 16, 3, 9, cyan, 1);
+    ui.reminder_icon_dot = make_rect(ui.reminder_card, 22, 28, 3, 3, cyan, 1);
+    ui.reminder_title = make_label(ui.reminder_card, "暂无待处理", 42, 12, 154, cyan);
+    lv_obj_set_style_text_align(ui.reminder_title, LV_TEXT_ALIGN_LEFT, 0);
+    ui.reminder_body = make_label(ui.reminder_card, "等待新请求", 12, 48, 184, cyan);
+    lv_obj_set_style_text_align(ui.reminder_body, LV_TEXT_ALIGN_LEFT, 0);
+    ui.reminder_read = make_label(ui.screen[2], "", 24, 152, 192, cyan);
+    ui.reminder_title_motion = (label_motion_t){ui.reminder_title, 12, 8};
+    ui.reminder_body_motion = (label_motion_t){ui.reminder_body, 48, 8};
+    ui.reminder_read_motion = (label_motion_t){ui.reminder_read, 152, 7};
     ui.captions[1].images[0] = lv_image_create(ui.screen[2]);
-    lv_obj_set_pos(ui.captions[1].images[0], 16, 144);
+    lv_obj_set_pos(ui.captions[1].images[0], 16, 190);
     lv_obj_set_size(ui.captions[1].images[0], CAPTION_WIDTH, CAPTION_HEIGHT);
     lv_obj_set_hidden(ui.captions[1].images[0], true);
     ui.captions[1].image_count = 1;
@@ -642,16 +757,18 @@ static void create_screens(void)
     style_screen(ui.screen[3]);
     lv_obj_t *pair_ring = lv_obj_create(ui.screen[3]);
     lv_obj_remove_style_all(pair_ring);
-    lv_obj_set_size(pair_ring, 154, 154);
-    lv_obj_set_pos(pair_ring, 43, 36);
+    lv_obj_set_size(pair_ring, 150, 150);
+    lv_obj_set_pos(pair_ring, 45, 40);
     lv_obj_set_style_radius(pair_ring, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(pair_ring, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(pair_ring, ui_color(cyan), 0);
     lv_obj_set_style_border_width(pair_ring, 3, 0);
-    make_label(ui.screen[3], "蓝牙配对码", 48, 44, 144, cyan);
-    ui.pairing_passkey = make_label(ui.screen[3], "000000", 64, 101, 112, cyan);
-    make_label(ui.screen[3], "请在电脑输入", 48, 154, 144, cyan);
-    ui.pairing_motion = (label_motion_t){ui.pairing_passkey, 101, 8};
+    make_label(ui.screen[3], "蓝牙配对码", 48, 48, 144, cyan);
+    ui.pairing_passkey = make_label(ui.screen[3], "000000", 64, 104, 112, cyan);
+    make_label(ui.screen[3], "请在电脑输入", 48, 158, 144, cyan);
+    ui.pairing_motion = (label_motion_t){ui.pairing_passkey, 104, 8};
+
+    create_status_bar();
 
     ui.feedback_banner = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(ui.feedback_banner);
@@ -665,6 +782,7 @@ static void create_screens(void)
     ui.feedback_label = make_label(ui.feedback_banner, "", 4, 6, 164, cyan);
     lv_obj_set_hidden(ui.feedback_banner, true);
 }
+
 
 /* Initialize the official ESP LCD port with a small RGB565 partial buffer. */
 void box0_ui_init(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel)
@@ -688,6 +806,9 @@ void box0_ui_init(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel)
     create_screens();
     ui.page = 0;
     ui.state = UINT8_MAX;
+    ui.link_phase = 0;
+    ui.battery_level = -1;
+    ui.battery_charging = false;
     lv_screen_load(ui.screen[0]);
     update_indicators(0, false);
     lvgl_port_unlock();
@@ -710,13 +831,65 @@ void box0_ui_set_page(uint8_t page, bool forward)
     lvgl_port_unlock();
 }
 
+/* Update the top-left link badge without disturbing the active page. */
+void box0_ui_set_link(uint8_t phase)
+{
+    if (!ui.link_label || phase > 2) return;
+    lvgl_port_lock(0);
+    if (phase != ui.link_phase) {
+        ui.link_phase = phase;
+        lv_label_set_text(ui.link_label, link_titles[phase]);
+        lv_obj_set_style_text_color(ui.link_label, ui_color(link_colors[phase]), 0);
+        for (unsigned i = 0; i < 3; ++i)
+            lv_obj_set_style_line_color(ui.bt_segments[i], ui_color(link_colors[phase]), 0);
+    }
+    lvgl_port_unlock();
+}
+
+/* Pick a battery accent that stays readable on the dark top bar. */
+static uint16_t battery_ink(int level)
+{
+    if (level < 0) return 0x7bef;
+    if (level <= 20) return 0xf800;
+    if (level <= 50) return 0xfd20;
+    return 0x07e0;
+}
+
+/* Update the top-right battery cell, percentage, and charging bolt. */
+void box0_ui_set_power(int level, bool charging)
+{
+    if (!ui.battery_body) return;
+    if (level < -1) level = -1;
+    if (level > 100) level = 100;
+    lvgl_port_lock(0);
+    if (level != ui.battery_level) {
+        ui.battery_level = level;
+        uint16_t ink = battery_ink(level);
+        lv_obj_set_width(ui.battery_fill, level <= 0 ? 0 : 2 + 19 * level / 100);
+        lv_obj_set_style_bg_color(ui.battery_fill, ui_color(ink), 0);
+        lv_obj_set_style_border_color(ui.battery_body, ui_color(ink), 0);
+        lv_obj_set_style_bg_color(ui.battery_nub, ui_color(ink), 0);
+        lv_obj_set_style_text_color(ui.battery_percent, ui_color(ink), 0);
+        char text[8];
+        if (level < 0) snprintf(text, sizeof(text), "--");
+        else snprintf(text, sizeof(text), "%d%%", level);
+        lv_label_set_text(ui.battery_percent, text);
+    }
+    if (charging != ui.battery_charging) {
+        ui.battery_charging = charging;
+        lv_obj_set_hidden(ui.battery_bolt, !charging);
+    }
+    lvgl_port_unlock();
+}
+
 /* Slide the avatar ring while the expression and task title change. */
 static void update_status(uint8_t state, uint16_t accent)
 {
     if (state != ui.state) {
         set_label_animated(&ui.status_value_motion, state_titles[state]);
-        lv_obj_set_style_text_color(ui.status_title, ui_color(accent), 0);
+        set_label_animated(&ui.status_hint_motion, state_hints[state]);
         lv_obj_set_style_text_color(ui.status_value, ui_color(accent), 0);
+        lv_obj_set_style_border_color(ui.face_ring, ui_color(accent), 0);
         int eye_height = state == 4 ? 4 : (state == 3 ? 17 : 13);
         animate_eye_height(ui.left_eye, eye_height);
         animate_eye_height(ui.right_eye, eye_height);
@@ -726,7 +899,7 @@ static void update_status(uint8_t state, uint16_t accent)
         lv_anim_init(&halo);
         lv_anim_set_var(&halo, ui.face_ring);
         lv_anim_set_exec_cb(&halo, halo_size_exec);
-        lv_anim_set_values(&halo, 140, 154);
+        lv_anim_set_values(&halo, 128, 140);
         lv_anim_set_duration(&halo, 220);
         lv_anim_set_reverse_duration(&halo, 260);
         lv_anim_set_repeat_count(&halo, state == 2 ? LV_ANIM_REPEAT_INFINITE : 1);
@@ -749,6 +922,8 @@ static void update_usage(uint8_t quota, uint32_t tokens, const uint8_t *window,
     set_label_animated(&ui.window_motion, name);
     lv_obj_set_style_text_color(ui.usage_title, ui_color(accent), 0);
     lv_obj_set_style_text_color(ui.usage_window, ui_color(accent), 0);
+    for (unsigned i = 0; i < 3; ++i)
+        lv_obj_set_style_bg_color(ui.usage_icon[i], ui_color(accent), 0);
     if (percent == UINT8_MAX) {
         lv_anim_delete(&ui.quota_number, number_motion_exec);
         set_label_animated(&ui.percent_motion, "--");
@@ -820,7 +995,8 @@ static void update_reminder(uint8_t state, uint32_t reminder_id, bool read,
                         state == 7 ? "Codex需要批准" :
                         state == 6 ? "未确认" : "暂无待处理";
     const char *body = state == 3 ? (read ? "已读仍待处理" : "请在电脑处理") :
-                       state == 7 ? (read ? "已读仍待处理" : "请在电脑确认") : "暂无待处理";
+                       state == 7 ? (read ? "已读仍待处理" : "请在电脑确认") :
+                       state == 6 ? "状态待确认" : "等待新请求";
     set_label_animated(&ui.reminder_title_motion, title);
     set_label_animated(&ui.reminder_body_motion, body);
     set_label_animated(&ui.reminder_read_motion,
@@ -830,6 +1006,9 @@ static void update_reminder(uint8_t state, uint32_t reminder_id, bool read,
     lv_obj_set_style_text_color(ui.reminder_body, ui_color(accent), 0);
     lv_obj_set_style_text_color(ui.reminder_read, ui_color(accent), 0);
     lv_obj_set_style_border_color(ui.reminder_card, ui_color(accent), 0);
+    lv_obj_set_style_border_color(ui.reminder_icon_ring, ui_color(accent), 0);
+    lv_obj_set_style_bg_color(ui.reminder_icon_bar, ui_color(accent), 0);
+    lv_obj_set_style_bg_color(ui.reminder_icon_dot, ui_color(accent), 0);
     if (reminder_id != ui.last_reminder_id || read != ui.reminder_read_state) pulse_alert_card();
     ui.last_reminder_id = reminder_id;
     ui.reminder_read_state = read;
@@ -905,7 +1084,7 @@ void box0_ui_show_pairing(bool visible, uint32_t passkey)
 void box0_ui_set_feedback(uint8_t feedback)
 {
     if (!ui.feedback_banner) return;
-    if (feedback > 3) abort();
+    if (feedback > 4) abort();
     lvgl_port_lock(0);
     if (feedback == ui.feedback_state) {
         lvgl_port_unlock();
@@ -917,7 +1096,7 @@ void box0_ui_set_feedback(uint8_t feedback)
         lv_anim_delete(ui.feedback_banner, feedback_opa_exec);
         lv_obj_set_hidden(ui.feedback_banner, true);
     } else {
-        static const char *const feedback_text[] = {"", "调试禁声", "静音已开", "提示音已开"};
+        static const char *const feedback_text[] = {"", "调试禁声", "静音已开", "提示音已开", "正在关机"};
         lv_label_set_text(ui.feedback_label, feedback_text[feedback]);
         lv_obj_set_hidden(ui.feedback_banner, false);
         lv_obj_align(ui.feedback_banner, LV_ALIGN_TOP_MID, 0, -38);
@@ -926,7 +1105,7 @@ void box0_ui_set_feedback(uint8_t feedback)
         lv_anim_init(&slide);
         lv_anim_set_var(&slide, ui.feedback_banner);
         lv_anim_set_exec_cb(&slide, feedback_y_exec);
-        lv_anim_set_values(&slide, -38, 14);
+        lv_anim_set_values(&slide, -38, 32);
         lv_anim_set_duration(&slide, 240);
         lv_anim_set_path_cb(&slide, lv_anim_path_overshoot);
         lv_anim_start(&slide);
