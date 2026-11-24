@@ -1,0 +1,8 @@
+menu "BOX0 Assistant"
+config BOX0_DEBUG_SILENT
+    bool "Lock audio off during debugging"
+    default y
+    help
+        Keeps codec power off and prevents audio driver initialization and playback.
+        Disabling this option permits sound after the user unmutes the device.
+endmenu

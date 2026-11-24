@@ -1,0 +1,13 @@
+# 原始 Flash 可能包含设备配网信息，不能提交到版本库。
+backups/
+runtime/
+__pycache__/
+*.py[cod]
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+mac/BOX0Probe.app/
+mac/.swift-cache/
+.codex/hooks.json
+.DS_Store
