@@ -7,6 +7,9 @@ import SQLite3
 import ServiceManagement
 import UserNotifications
 
+/// Swift 侧没有导出 SQLITE_TRANSIENT，绑定文本时显式复制参数。
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
 /// 管理菜单栏、蓝牙连接、状态同步和当前 Codex 会话观察。
 final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, NSMenuDelegate {
     private let serviceID = CBUUID(string: "D9E80001-A5F5-4E3A-A98A-45D594827BB0")
@@ -57,6 +60,15 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
     private var pendingWrite: Data?
     private var feed: Process?
     private var feedBuffer = Data()
+    private var autoFollowEnabled: Bool
+    private var autoFollowMenu: NSMenuItem?
+    private var hookStatusMenuItem: NSMenuItem!
+    private var autoFollowTimer: Timer?
+    private var autoFollowPrimed = false
+    private var hookReadOffset: UInt64 = 0
+    private var hookFileNumber: UInt64 = 0
+    private var selectingThread = false
+    private var threadLookups: [String: (caption: String, observable: Bool)] = [:]
     private var notificationAuthorizationRequested = false
     private var lastReminderState: Int?
     private var lastReminderID: UInt32?
@@ -75,6 +87,9 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         self.menuEnabled = menuEnabled
         self.verifyOnce = verifyOnce
         self.verifyContent = verifyContent
+        // 单次测试实例（--watch）不自动切换聊天；菜单栏模式默认跟随最近活跃聊天。
+        self.autoFollowEnabled = menuEnabled
+            && (UserDefaults.standard.object(forKey: "box0.autoFollow") as? Bool ?? true)
         super.init()
         if menuEnabled { configureMenu() }
         manager = CBCentralManager(delegate: self, queue: nil)
@@ -162,6 +177,15 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         let select = NSMenuItem(title: "选择 Codex 会话…", action: #selector(selectThread), keyEquivalent: "")
         select.target = self
         menu.addItem(select)
+        let auto = NSMenuItem(title: "自动跟随最近活跃聊天", action: #selector(toggleAutoFollow), keyEquivalent: "")
+        auto.target = self
+        auto.state = autoFollowEnabled ? .on : .off
+        autoFollowMenu = auto
+        menu.addItem(auto)
+        let hookStatus = NSMenuItem(title: "全局 Hook：检查中", action: nil, keyEquivalent: "")
+        hookStatus.isEnabled = false
+        hookStatusMenuItem = hookStatus
+        menu.addItem(hookStatus)
         let stop = NSMenuItem(title: "停止观察", action: #selector(stopWatching), keyEquivalent: "")
         stop.target = self
         menu.addItem(stop)
@@ -176,10 +200,15 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         quit.target = self
         menu.addItem(quit)
         statusItem.menu = menu
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollAutoFollow() }
+        RunLoop.main.add(timer, forMode: .common)
+        autoFollowTimer = timer
     }
 
     /// 菜单打开时读取系统真实注册状态，不把本地偏好当作已启用。
     func menuWillOpen(_ menu: NSMenu) {
+        autoFollowMenu?.state = autoFollowEnabled ? .on : .off
+        updateHookStatus()
         if #available(macOS 13.0, *) {
             switch SMAppService.mainApp.status {
             case .enabled:
@@ -336,8 +365,17 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         picker.addItems(withTitles: choices.map { $0.label })
         if let index = choices.firstIndex(where: { $0.id == watchedThread }) { picker.selectItem(at: index) }
         alert.accessoryView = picker
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        selectingThread = true
+        let response = alert.runModal()
+        selectingThread = false
+        guard response == .alertFirstButtonReturn else { return }
         let threadID = choices[picker.indexOfSelectedItem].id
+        // 手动选择表示用户要固定观察这个聊天，自动跟随随之关闭。
+        if autoFollowEnabled {
+            autoFollowEnabled = false
+            autoFollowMenu?.state = .off
+            UserDefaults.standard.set(false, forKey: "box0.autoFollow")
+        }
         if let previousThread = watchedThread, let previousReminder = lastReminderID {
             let identifier = "box0-\(previousThread)-\(previousReminder)"
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
@@ -365,6 +403,10 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
 
     /// 停止会话观察并将设备状态设为未确认，不影响 Codex 会话本身。
     @objc private func stopWatching() {
+        // 主动停止时同时关闭自动跟随，否则下一轮事件会立刻恢复观察。
+        autoFollowEnabled = false
+        autoFollowMenu?.state = .off
+        UserDefaults.standard.set(false, forKey: "box0.autoFollow")
         latestFeedLine = nil
         latestFeedState = nil
         activeReminderIDs = []
@@ -384,6 +426,121 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
                                             sessionID: currentSessionID, reminderID: 0)
         writePending()
         setStatus("已停止观察")
+    }
+
+    /// 切换是否自动跟随最近一次用户提交提示的聊天；关闭后保留当前选择。
+    @objc private func toggleAutoFollow() {
+        autoFollowEnabled.toggle()
+        autoFollowMenu?.state = autoFollowEnabled ? .on : .off
+        UserDefaults.standard.set(autoFollowEnabled, forKey: "box0.autoFollow")
+        if autoFollowEnabled {
+            // 重新开启时立即接受最近一条事件，之后只跟随新的用户提示。
+            autoFollowPrimed = false
+            pollAutoFollow()
+            setStatus("自动跟随已开启")
+        } else {
+            setStatus("自动跟随已关闭")
+        }
+    }
+
+    /// 读取 hook 日志新增部分；首次接受最近事件，之后只在新一轮用户提示时切换聊天。
+    private func pollAutoFollow() {
+        guard menuEnabled, autoFollowEnabled, !selectingThread, let slice = newHookData() else { return }
+        if slice.reset { autoFollowPrimed = false }
+        let events = HookTail.recentEvents(in: slice.data)
+        var candidate: (id: String, caption: String)?
+        for event in events {
+            if autoFollowPrimed && event.kind != "UserPromptSubmit" { continue }
+            guard let lookup = lookupThread(event.threadID), lookup.observable else { continue }
+            candidate = (event.threadID, lookup.caption)
+            break
+        }
+        autoFollowPrimed = true
+        guard let candidate, candidate.id != watchedThread else { return }
+        followThread(candidate.id, caption: candidate.caption)
+    }
+
+    private func newHookData() -> HookTail.Slice? {
+        HookTail.newData(at: projectRoot.appendingPathComponent("runtime/hook-events.jsonl"),
+                         offset: &hookReadOffset, fileNumber: &hookFileNumber)
+    }
+
+    private var projectRoot: URL {
+        Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    /// 查询聊天项目、标题和可观察性；Guardian 与子代理线程不参与自动跟随。
+    private func lookupThread(_ id: String) -> (caption: String, observable: Bool)? {
+        if let cached = threadLookups[id] { return cached }
+        let databaseURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/state_5.sqlite")
+        var database: OpaquePointer?
+        guard sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if let database { sqlite3_close(database) }
+            return nil
+        }
+        defer { sqlite3_close(database) }
+        sqlite3_busy_timeout(database, 500)
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let query = "SELECT title, cwd, thread_source, archived FROM threads WHERE id = ?"
+        guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else { return nil }
+        sqlite3_bind_text(statement, 1, id, -1, sqliteTransient)
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              let titleBytes = sqlite3_column_text(statement, 0),
+              let cwdBytes = sqlite3_column_text(statement, 1) else { return nil }
+        let title = String(cString: titleBytes).replacingOccurrences(of: "\n", with: " ")
+        let cwd = String(cString: cwdBytes)
+        let project = URL(fileURLWithPath: cwd).lastPathComponent
+        let source = sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? ""
+        let archived = sqlite3_column_int(statement, 3) != 0
+        // 临时目录里的测试会话不参与自动跟随，避免设备停留在验证任务上。
+        let ephemeral = cwd.hasPrefix("/private/tmp/") || cwd.hasPrefix("/tmp/")
+        let observable = !archived && !ephemeral && (source.isEmpty || source == "user")
+        let lookup = ("\(project) · \(title)", observable)
+        if threadLookups.count > 512 { threadLookups.removeAll() }
+        threadLookups[id] = lookup
+        return lookup
+    }
+
+    /// 切换数据源到指定聊天，并清理旧聊天的提醒状态。
+    private func followThread(_ id: String, caption: String) {
+        if let previous = watchedThread, let previousReminder = lastReminderID {
+            let identifier = "box0-\(previous)-\(previousReminder)"
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
+        }
+        lastReminderID = nil
+        lastReminderState = nil
+        acknowledgedReminderIDs.removeAll()
+        watchedThread = id
+        watchedCaption = caption
+        UserDefaults.standard.set(id, forKey: "box0.threadID")
+        UserDefaults.standard.set(caption, forKey: "box0.threadCaption")
+        captionKey = ""
+        auxiliaryMessages = [nil, nil, nil, nil]
+        currentSessionID = 0
+        currentReminderID = 0
+        startFeed(threadID: id)
+        setStatus("自动跟随：\(caption)")
+    }
+
+    /// 显示用户级 hook 的安装与信任状态；信任由 Codex 的 /hooks 流程记录。
+    private func updateHookStatus() {
+        let globalHooks = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/hooks.json")
+        guard FileManager.default.fileExists(atPath: globalHooks.path) else {
+            hookStatusMenuItem.title = "全局 Hook：未安装"
+            return
+        }
+        let configPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/config.toml")
+        let config = (try? String(contentsOf: configPath, encoding: .utf8)) ?? ""
+        let trusted = config.components(separatedBy: "\(globalHooks.path):").count - 1
+        if trusted >= 6 {
+            hookStatusMenuItem.title = "全局 Hook：已安装并信任"
+        } else if trusted > 0 {
+            hookStatusMenuItem.title = "全局 Hook：部分待信任（Codex /hooks）"
+        } else {
+            hookStatusMenuItem.title = "全局 Hook：待信任（Codex /hooks）"
+        }
     }
 
     /// 退出菜单栏程序并结束其只读数据源进程。
@@ -449,8 +606,11 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         discoveredDevices[peripheral.identifier] = peripheral
         guard self.peripheral == nil else { return }
         if menuEnabled && selectedDeviceID != peripheral.identifier.uuidString {
-            if selectedDeviceID == nil { setConnectionStatus("已发现设备，请从菜单选择") }
-            return
+            // 尚未保存设备时自动连接唯一发现的 BOX0；更换设备仍走“断开并忘记设备”。
+            guard selectedDeviceID == nil else { return }
+            selectedDeviceID = peripheral.identifier.uuidString
+            UserDefaults.standard.set(selectedDeviceID, forKey: "box0.deviceID")
+            setConnectionStatus("已发现设备，正在自动连接")
         }
         self.peripheral = peripheral
         peripheral.delegate = self
@@ -524,6 +684,8 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         peripheral.setNotifyValue(true, for: buttonCharacteristic)
         pendingWrite = pendingWrite ?? payload
         writePending()
+        // 先按自动跟随选择聊天，再启动数据源；没有可跟随事件时保留已保存的选择。
+        if autoFollowEnabled { pollAutoFollow() }
         if let watchedThread, feed == nil { startFeed(threadID: watchedThread) }
     }
 
@@ -697,7 +859,7 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         activeReminderIDs = []
         lastReminderState = nil
         feedBuffer.removeAll()
-        let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        let root = projectRoot
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")

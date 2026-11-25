@@ -391,3 +391,20 @@
 - 本次链路连续观察未见自动重连；授权配对提示不再循环。状态值为 6（未确认），来自当前 Codex feed/hook 数据状态，不代表 BLE 离线。状态读取回执只证明固件协议接收，不能替代 LCD 实际刷新、物理按键或页面视觉验收。
 - 认证期间曾打开 USB 串口并触发 `USB_UART_CHIP_RESET`，该次配对尝试被设备复位中断，不计为配对失败证据。之后重新配对时未再连接串口；调试静音锁保持开启，全程无声音测试。
 
+## 2026-11-24 像素鱼缸页
+
+- LVGL 普通页扩为四页，鱼缸页保留共享蓝牙/电池状态栏；像素资源由 `firmware/generate_fish_assets.py` 生成，包含透视背景、三色鱼各两帧/双朝向、前景水草和预览 PNG。
+- 中键短按在鱼缸页投喂，鱼靠近落下的饲料；累计 6 次和 15 次解锁后续鱼，主鱼逐级长大。投喂次数写入 NVS，启动时回读。左右键、提醒自动跳页、配对页和中键长按逻辑保持现有行为。
+- `idf.py -C firmware build` 通过；应用镜像 `0xf53a0` 字节，1 MiB 应用分区剩余 `0xac60` 字节（约 4%）。尚未烧录，未检查 LCD 上的像素缩放、帧率、NVS 断电回读或三键实机交互；本轮未检测到 USB 串口。
+
+
+## 2026-11-25 自动跟随最近聊天与用户级 Hook
+
+- 现场核对：设备经 BLE 连接正常；旧进程是 11-24 13:14 遗留的 `BOX0Probe --watch 01a1f86b…` 测试实例，`--watch` 不创建菜单栏，且该旧聊天在 `runtime/hook-events.jsonl` 中没有任何事件。数据源实际仍在输出额度 45% 和今日本机 Token，因此“未确认”来自所选聊天没有可观察事件，不是蓝牙或用量链路故障。
+- 旧聊天 `01a1f86b…` 的最后活动时间是 11-24 14:28；它在 hook 信任后继续运行时仍未产生事件，符合“已打开旧聊天需要新建聊天才会加载项目 Hook”的既有边界。11-25 的 Codex 会话位于 GREAIO/queen-bee，没有项目级 Hook。
+- 新增用户级安装脚本 `tools/install_global_hooks.py`：从 `tools/hooks-probe.json` 生成 `~/.codex/hooks.json`，命令固定到当前项目，权限 0600，内容相同时不重写；`--trust` 只在项目 hook 已存在 `trusted_hash` 时复用相同定义，并先备份 `~/.codex/config.toml`。本轮已安装 6 个用户级 Hook 并复用项目信任，配置备份为 `~/.codex/config.toml.bak-box0-hooks-20261125115709`。
+- 通过 `codex app-server` 的 `hooks/list` 只读查询验证：`/Users/mingyu.ge/Documents/ChatGPT/GREAIO` 和 BOX0 均发现 6 个 `user` 来源 Hook，全部为 `trusted`；BOX0 同时加载项目 Hook，因此同一事件会记录两次。状态机对重复事件幂等，未改变判断逻辑。
+- Mac 端新增 `mac/HookTail.swift` 和“自动跟随最近活跃聊天”菜单项，默认开启：启动时接受日志中最近一条可观察事件，之后只在新一轮 `UserPromptSubmit` 时切换，避免后台工具事件把设备切走；Guardian、子代理和已归档线程被排除。手动“选择 Codex 会话…”或“停止观察”会关闭自动跟随；菜单新增全局 Hook 安装/信任状态行。首次没有保存设备时会自动连接唯一发现的 BOX0，避免重启后停在扫描状态。
+- 验证：`HookTail` 单元测试覆盖完整行、末尾半行、窗口前缀截断、增量读取、截断/替换重置；Python 32 项测试、Mac 构建和 `tools/check_quota_interop.sh` 均通过。用 `codex exec` 在 `/private/tmp/box0-hooktest` 发起一次最小任务，用户级 Hook 实际写入 `UserPromptSubmit`/`Stop`（会话 `01a210da…`），Mac 数据源自动从旧聊天切换到该会话；BLE 保持连接。测试会话已归档，临时目录已删除。
+- 固件 `idf.py -C firmware build` 通过，应用镜像 `0xf52d0` 字节、SHA-256 `961c4e7f048abc08d06a41ab9825a7ce6fc7431679c6e344f89696817f57ca6c`，`CONFIG_BOX0_DEBUG_SILENT=y`。当前只有 BLE、没有 `/dev/cu.usbmodem*`，因此尚未烧录；插上 USB 后只需写 `0x10000` 应用分区以保留 NVS/配对。
+- 限制未变：最近 Hook 超过 90 秒仍显示“未确认”，本轮没有放宽；LCD 实际画面、按键和系统横幅仍未肉眼验收。

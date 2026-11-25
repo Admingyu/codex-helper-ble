@@ -10,6 +10,7 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #include "box0_font.h"
+#include "box0_fish_assets.h"
 
 #define UI_WIDTH 240
 #define UI_HEIGHT 240
@@ -19,6 +20,8 @@
 #define CAPTION_PIXELS (CAPTION_WIDTH * CAPTION_HEIGHT)
 #define MOTION_MS 220
 #define PAGE_DOTS_Y 231
+#define NORMAL_PAGE_COUNT 4
+#define FISH_COUNT 3
 
 /* Keep each animated label's resting position stable between model updates. */
 typedef struct {
@@ -71,11 +74,11 @@ typedef struct {
     int16_t target_height;
 } shape_motion_t;
 
-/* Own all LVGL objects and model values used by the four small screens. */
+/* Own all LVGL objects and model values used by the normal and pairing screens. */
 typedef struct {
-    lv_obj_t *screen[4];
-    lv_obj_t *indicator[3][3];
-    indicator_motion_t indicator_motion[3][3];
+    lv_obj_t *screen[5];
+    lv_obj_t *indicator[NORMAL_PAGE_COUNT][NORMAL_PAGE_COUNT];
+    indicator_motion_t indicator_motion[NORMAL_PAGE_COUNT][NORMAL_PAGE_COUNT];
     lv_obj_t *topbar;
     lv_obj_t *link_label;
     lv_obj_t *bt_segments[3];
@@ -109,6 +112,15 @@ typedef struct {
     lv_obj_t *reminder_read;
     lv_obj_t *reminder_card;
     lv_obj_t *pairing_passkey;
+    lv_obj_t *fish[FISH_COUNT];
+    lv_obj_t *fish_shadow[FISH_COUNT];
+    lv_obj_t *fish_pellet;
+    lv_obj_t *fish_feed_label;
+    int16_t fish_x[FISH_COUNT];
+    int8_t fish_direction[FISH_COUNT];
+    uint16_t fish_feed_count;
+    uint16_t fish_frame;
+    uint8_t fish_feeding_frames;
     label_motion_t status_value_motion;
     label_motion_t status_hint_motion;
     label_motion_t window_motion;
@@ -153,7 +165,7 @@ static const char *const state_hints[8] = {
     "等待蓝牙连接", "等待新任务", "Codex 正在处理", "请在电脑上回答",
     "本轮任务已完成", "本轮任务已中断", "暂无有效状态", "请在电脑上批准"
 };
-static const char *const window_names[3] = {"独立额度", "主额度", "次额度"};
+static const char *const window_names[3] = {"", "主额度", "次额度"};
 static const char *const link_titles[3] = {"未连接", "配对中", "已连接"};
 static const uint16_t link_colors[3] = {0x7bef, 0xfd20, 0x07e0};
 
@@ -319,14 +331,14 @@ static void set_number_animated(number_motion_t *number, int32_t value, char suf
     lv_anim_start(&animation);
 }
 
-/* Create the three small page indicators used instead of key instructions. */
-static void make_indicators(lv_obj_t *screen, lv_obj_t *indicators[3])
+/* Create four compact dots that identify the current normal page. */
+static void make_indicators(lv_obj_t *screen, lv_obj_t *indicators[NORMAL_PAGE_COUNT])
 {
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < NORMAL_PAGE_COUNT; ++i) {
         indicators[i] = lv_obj_create(screen);
         lv_obj_remove_style_all(indicators[i]);
         lv_obj_set_size(indicators[i], 7, 5);
-        lv_obj_set_pos(indicators[i], 99 + (int)i * 18, PAGE_DOTS_Y);
+        lv_obj_set_pos(indicators[i], 90 + (int)i * 18, PAGE_DOTS_Y);
         lv_obj_set_style_radius(indicators[i], LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(indicators[i], ui_color(0x6b4d), 0);
         lv_obj_set_style_bg_opa(indicators[i], LV_OPA_COVER, 0);
@@ -353,14 +365,14 @@ static void indicator_motion_exec(void *var, int32_t value)
     lv_obj_set_style_bg_color(motion->object, ui_color(motion->current_color), 0);
 }
 
-/* Animate all three page indicators together on a page change. */
+/* Animate the page indicators together on a normal-page change. */
 static void update_indicators(uint8_t page, bool animate)
 {
-    for (unsigned screen = 0; screen < 3; ++screen) {
-        for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned screen = 0; screen < NORMAL_PAGE_COUNT; ++screen) {
+        for (unsigned i = 0; i < NORMAL_PAGE_COUNT; ++i) {
             indicator_motion_t *motion = &ui.indicator_motion[screen][i];
             motion->object = ui.indicator[screen][i];
-            motion->center_x = (int16_t)(102 + 18 * (int)i);
+            motion->center_x = (int16_t)(93 + 18 * (int)i);
             motion->target_width = (int16_t)(i == page ? 18 : 7);
             motion->target_color = i == page ? 0x05ff : 0x6b4d;
             lv_anim_delete(motion, indicator_motion_exec);
@@ -631,11 +643,97 @@ static void pulse_alert_card(void)
     lv_anim_start(&animation);
 }
 
+/* Keep the four sprite poses for each fish in flash, indexed by tail frame and direction. */
+static const lv_image_dsc_t *const fish_sprites[FISH_COUNT][2][2] = {
+    {{&box0_fish_0_0_right, &box0_fish_0_0_left}, {&box0_fish_0_1_right, &box0_fish_0_1_left}},
+    {{&box0_fish_1_0_right, &box0_fish_1_0_left}, {&box0_fish_1_1_right, &box0_fish_1_1_left}},
+    {{&box0_fish_2_0_right, &box0_fish_2_0_left}, {&box0_fish_2_1_right, &box0_fish_2_1_left}},
+};
+
+/* Move fish at different speeds and depths; the front plant hides part of their path. */
+static void fish_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (ui.page != 3 || ui.pairing_visible) return;
+    static const int8_t bob[8] = {0, -1, -2, -1, 0, 1, 2, 1};
+    static const int16_t base_y[FISH_COUNT] = {94, 120, 150};
+    static const uint16_t thresholds[FISH_COUNT] = {0, 6, 15};
+    ++ui.fish_frame;
+    for (unsigned i = 0; i < FISH_COUNT; ++i) {
+        bool visible = ui.fish_feed_count >= thresholds[i];
+        lv_obj_set_hidden(ui.fish[i], !visible);
+        lv_obj_set_hidden(ui.fish_shadow[i], !visible);
+        if (!visible) continue;
+        int speed = i == 0 ? 2 : 1;
+        if (ui.fish_feeding_frames && i == 0) {
+            ui.fish_direction[i] = ui.fish_x[i] < 110 ? 1 : -1;
+            speed = 3;
+        }
+        ui.fish_x[i] += ui.fish_direction[i] * speed;
+        if (ui.fish_x[i] <= 24) { ui.fish_x[i] = 24; ui.fish_direction[i] = 1; }
+        if (ui.fish_x[i] >= 188) { ui.fish_x[i] = 188; ui.fish_direction[i] = -1; }
+        unsigned frame = (ui.fish_frame / (i + 2)) % 2;
+        lv_image_set_src(ui.fish[i], fish_sprites[i][frame][ui.fish_direction[i] < 0]);
+        lv_obj_set_pos(ui.fish[i], ui.fish_x[i], base_y[i] + bob[(ui.fish_frame + 2 * i) % 8]);
+        lv_obj_set_x(ui.fish_shadow[i], ui.fish_x[i] + 6);
+    }
+    if (ui.fish_feeding_frames) {
+        unsigned elapsed = 20 - ui.fish_feeding_frames;
+        lv_obj_set_pos(ui.fish_pellet, 119, 57 + (int)elapsed * 4);
+        lv_obj_set_hidden(ui.fish_pellet, false);
+        --ui.fish_feeding_frames;
+        if (!ui.fish_feeding_frames) lv_obj_set_hidden(ui.fish_pellet, true);
+    }
+}
+
+/* Assemble the pixel-art aquarium behind the shared status bar. */
+static void create_fish_tank(void)
+{
+    lv_obj_t *screen = ui.screen[3];
+    lv_obj_t *background = lv_image_create(screen);
+    lv_image_set_src(background, &box0_tank_backdrop);
+    lv_image_set_pivot(background, 0, 0);
+    lv_image_set_antialias(background, false);
+    lv_image_set_scale(background, 512);
+    lv_obj_set_pos(background, 0, 28);
+    static const int16_t initial_x[FISH_COUNT] = {42, 157, 86};
+    static const int16_t shadow_y[FISH_COUNT] = {178, 183, 189};
+    for (unsigned i = 0; i < FISH_COUNT; ++i) {
+        ui.fish_x[i] = initial_x[i];
+        ui.fish_direction[i] = i == 1 ? -1 : 1;
+        ui.fish_shadow[i] = make_rect(screen, initial_x[i] + 6, shadow_y[i], 30 - (int)i * 5,
+                                      3, 0x122b, 0);
+        lv_obj_set_style_radius(ui.fish_shadow[i], LV_RADIUS_CIRCLE, 0);
+        ui.fish[i] = lv_image_create(screen);
+        lv_image_set_src(ui.fish[i], fish_sprites[i][0][ui.fish_direction[i] < 0]);
+        lv_image_set_pivot(ui.fish[i], 0, 0);
+        lv_image_set_antialias(ui.fish[i], false);
+        lv_image_set_scale(ui.fish[i], i == 0 ? 384 : 320);
+        lv_obj_set_pos(ui.fish[i], initial_x[i], 94 + (int)i * 27);
+        lv_obj_set_hidden(ui.fish[i], i != 0);
+        lv_obj_set_hidden(ui.fish_shadow[i], i != 0);
+    }
+    ui.fish_pellet = make_rect(screen, 119, 57, 5, 5, 0xfcc0, 0);
+    lv_obj_set_hidden(ui.fish_pellet, true);
+    for (unsigned i = 0; i < 2; ++i) {
+        lv_obj_t *plant = lv_image_create(screen);
+        lv_image_set_src(plant, &box0_tank_plant);
+        lv_image_set_pivot(plant, 0, 0);
+        lv_image_set_antialias(plant, false);
+        lv_image_set_scale(plant, 512);
+        lv_obj_set_pos(plant, i ? 190 : 14, i ? 130 : 127);
+    }
+    make_label(screen, "鱼缸", 88, 32, 64, 0xbfff);
+    ui.fish_feed_label = make_label(screen, "投喂 0", 18, 205, 100, 0xffe0);
+    make_label(screen, "中键投喂", 120, 205, 104, 0xffe0);
+    if (!lv_timer_create(fish_timer_cb, 100, NULL)) abort();
+}
+
 /* Build all static screen objects and the transition-ready pairing screen. */
 static void create_screens(void)
 {
     const uint16_t cyan = 0x05ff;
-    for (unsigned page = 0; page < 3; ++page) {
+    for (unsigned page = 0; page < NORMAL_PAGE_COUNT; ++page) {
         ui.screen[page] = lv_obj_create(NULL);
         style_screen(ui.screen[page]);
         make_indicators(ui.screen[page], ui.indicator[page]);
@@ -697,7 +795,7 @@ static void create_screens(void)
     for (unsigned i = 0; i < 3; ++i)
         ui.usage_icon[i] = make_rect(ui.screen[1], 24 + (int)i * 7, 40 - (int)i * 4,
                                      5, 8 + (int)i * 4, cyan, 1);
-    ui.usage_window = make_label(ui.screen[1], "独立额度", 40, 52, 160, cyan);
+    ui.usage_window = make_label(ui.screen[1], "", 40, 52, 160, cyan);
     ui.usage_percent = make_label(ui.screen[1], "--", 72, 72, 96, cyan);
     ui.usage_bar = lv_bar_create(ui.screen[1]);
     lv_obj_set_pos(ui.usage_bar, 16, 96);
@@ -713,7 +811,7 @@ static void create_screens(void)
     lv_obj_set_style_bg_opa(ui.usage_bar, LV_OPA_COVER, LV_PART_INDICATOR);
     lv_obj_set_style_radius(ui.usage_bar, 4, LV_PART_INDICATOR);
     lv_obj_set_style_anim_time(ui.usage_bar, 420, 0);
-    ui.token_label = make_label(ui.screen[1], "今日本机Token", 32, 128, 176, cyan);
+    ui.token_label = make_label(ui.screen[1], "Today", 32, 128, 176, cyan);
     ui.token_value = make_label(ui.screen[1], "--", 64, 150, 112, cyan);
     make_rect(ui.screen[1], 16, 180, 208, 1, 0x2965, 0);
     ui.source_label = make_label(ui.screen[1], "日期", 24, 190, 52, cyan);
@@ -753,9 +851,11 @@ static void create_screens(void)
     lv_obj_set_hidden(ui.captions[1].images[0], true);
     ui.captions[1].image_count = 1;
 
-    ui.screen[3] = lv_obj_create(NULL);
-    style_screen(ui.screen[3]);
-    lv_obj_t *pair_ring = lv_obj_create(ui.screen[3]);
+    create_fish_tank();
+
+    ui.screen[4] = lv_obj_create(NULL);
+    style_screen(ui.screen[4]);
+    lv_obj_t *pair_ring = lv_obj_create(ui.screen[4]);
     lv_obj_remove_style_all(pair_ring);
     lv_obj_set_size(pair_ring, 150, 150);
     lv_obj_set_pos(pair_ring, 45, 40);
@@ -763,9 +863,9 @@ static void create_screens(void)
     lv_obj_set_style_bg_opa(pair_ring, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(pair_ring, ui_color(cyan), 0);
     lv_obj_set_style_border_width(pair_ring, 3, 0);
-    make_label(ui.screen[3], "蓝牙配对码", 48, 48, 144, cyan);
-    ui.pairing_passkey = make_label(ui.screen[3], "000000", 64, 104, 112, cyan);
-    make_label(ui.screen[3], "请在电脑输入", 48, 158, 144, cyan);
+    make_label(ui.screen[4], "蓝牙配对码", 48, 48, 144, cyan);
+    ui.pairing_passkey = make_label(ui.screen[4], "000000", 64, 104, 112, cyan);
+    make_label(ui.screen[4], "请在电脑输入", 48, 158, 144, cyan);
     ui.pairing_motion = (label_motion_t){ui.pairing_passkey, 104, 8};
 
     create_status_bar();
@@ -817,7 +917,7 @@ void box0_ui_init(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel)
 /* Change the active page using a short movement in the button direction. */
 void box0_ui_set_page(uint8_t page, bool forward)
 {
-    if (page > 2 || !ui.screen[0]) return;
+    if (page >= NORMAL_PAGE_COUNT || !ui.screen[0]) return;
     lvgl_port_lock(0);
     if (page != ui.page) {
         ui.page = page;
@@ -828,6 +928,33 @@ void box0_ui_set_page(uint8_t page, bool forward)
                                 180, 0, false);
         }
     }
+    lvgl_port_unlock();
+}
+
+/* Set the persisted feeding count and unlock residents at six and fifteen feeds. */
+void box0_ui_set_fish_progress(uint16_t feed_count)
+{
+    if (!ui.fish_feed_label) return;
+    lvgl_port_lock(0);
+    ui.fish_feed_count = feed_count;
+    lv_label_set_text_fmt(ui.fish_feed_label, "投喂 %u", (unsigned)feed_count);
+    lv_image_set_scale(ui.fish[0], feed_count >= 15 ? 512 : (feed_count >= 6 ? 448 : 384));
+    for (unsigned i = 1; i < FISH_COUNT; ++i) {
+        bool visible = feed_count >= (i == 1 ? 6 : 15);
+        lv_obj_set_hidden(ui.fish[i], !visible);
+        lv_obj_set_hidden(ui.fish_shadow[i], !visible);
+    }
+    lvgl_port_unlock();
+}
+
+/* Refresh growth after a successful save, then drop a pellet into the tank. */
+void box0_ui_feed_fish(uint16_t feed_count)
+{
+    box0_ui_set_fish_progress(feed_count);
+    lvgl_port_lock(0);
+    ui.fish_feeding_frames = 20;
+    lv_obj_set_pos(ui.fish_pellet, 119, 57);
+    lv_obj_set_hidden(ui.fish_pellet, false);
     lvgl_port_unlock();
 }
 
@@ -1069,7 +1196,7 @@ void box0_ui_show_pairing(bool visible, uint32_t passkey)
     lvgl_port_lock(0);
     if (visible != ui.pairing_visible) {
         ui.pairing_visible = visible;
-        lv_screen_load_anim(visible ? ui.screen[3] : ui.screen[ui.page],
+        lv_screen_load_anim(visible ? ui.screen[4] : ui.screen[ui.page],
                             LV_SCREEN_LOAD_ANIM_FADE_IN, 180, 0, false);
     }
     if (visible) {

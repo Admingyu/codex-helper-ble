@@ -15,7 +15,7 @@ def main():
     if len(sys.argv) != 2:
         raise ValueError("请提供 Noto Sans CJK 字体路径")
     font = ImageFont.truetype(sys.argv[1], 16)
-    chars = sorted(set("调试禁声静音已开提示统计日期蓝牙配对码独立主次重置北京时间同步: 本轮离线空闲工作中需要输入已完成未确认已中断需要批准状态用量提醒剩余额度今日本机左右上下页面切键标记读仍待处理请在电脑确认CodexToken暂无--0123456789.%KMB连接等新任务正回答有效账户求醒关"))
+    chars = sorted(set("调试禁声静音已开提示统计日期蓝牙配对码主次重置北京时间同步: 本轮离线空闲工作中需要输入已完成未确认已中断需要批准状态用量提醒剩余额度本左右上下页面切键标记读仍待处理请在电脑确认CodexToday暂无--0123456789.%KMB连接等新任务正回答有效账户求醒关鱼缸投喂"))
     lines = ["/* 由 generate_font.py 生成；Noto Sans CJK，SIL OFL 1.1。 */",
              "#pragma once", "#include <stdint.h>",
              "/* 一个 16×20 单色字模，每行两个字节。 */",

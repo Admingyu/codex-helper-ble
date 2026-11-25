@@ -7,5 +7,5 @@ mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cp "$task_dir/Info.plist" "$app_bundle/Contents/Info.plist"
 printf 'APPL????' > "$app_bundle/Contents/PkgInfo"
 mkdir -p "$task_dir/.swift-cache"
-xcrun swiftc -parse-as-library -module-cache-path "$task_dir/.swift-cache" "$task_dir/Box0Probe.swift" "$task_dir/Box0QuotaMessage.swift" "$task_dir/Box0CaptionMessage.swift" -o "$app_bundle/Contents/MacOS/BOX0Probe" -framework AppKit -framework CoreBluetooth -framework UserNotifications -framework ServiceManagement -lsqlite3
+xcrun swiftc -parse-as-library -module-cache-path "$task_dir/.swift-cache" "$task_dir/Box0Probe.swift" "$task_dir/Box0QuotaMessage.swift" "$task_dir/Box0CaptionMessage.swift" "$task_dir/HookTail.swift" -o "$app_bundle/Contents/MacOS/BOX0Probe" -framework AppKit -framework CoreBluetooth -framework UserNotifications -framework ServiceManagement -lsqlite3
 codesign --force --deep --sign - "$app_bundle"

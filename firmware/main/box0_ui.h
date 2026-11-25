@@ -6,7 +6,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 
-/* Initialize LVGL and create the status, usage, reminder, and pairing screens. */
+/* Initialize LVGL and create the status, usage, reminder, aquarium, and pairing screens. */
 void box0_ui_init(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel);
 
 /* Load a normal page with a direction-aware screen transition. */
@@ -30,3 +30,9 @@ void box0_ui_show_pairing(bool visible, uint32_t passkey);
 
 /* Show short mute feedback above the current screen; zero hides it. */
 void box0_ui_set_feedback(uint8_t feedback);
+
+/* Restore persisted feeding progress and show the corresponding aquarium residents. */
+void box0_ui_set_fish_progress(uint16_t feed_count);
+
+/* Animate one feeding action after its progress has been saved to NVS. */
+void box0_ui_feed_fish(uint16_t feed_count);

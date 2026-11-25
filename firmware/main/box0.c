@@ -27,6 +27,7 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "box0_protocol.h"
@@ -44,8 +45,8 @@ typedef enum { STATE_OFFLINE, STATE_IDLE, STATE_WORKING, STATE_WAITING, STATE_DO
 /* 用量未知时分别使用 255 和 UINT32_MAX，不能把缺失值显示成零。 */
 typedef struct { display_state_t state; uint8_t quota; uint32_t tokens; uint32_t reminder_id; uint32_t session_id; uint32_t updated_at; } display_data_t;
 
-/* 页面固定为状态、用量、提醒，左右键循环切换。 */
-typedef enum { PAGE_STATUS, PAGE_USAGE, PAGE_REMINDERS, PAGE_COUNT } display_page_t;
+/* 左右键在状态、用量、提醒和鱼缸间循环；配对页单独覆盖。 */
+typedef enum { PAGE_STATUS, PAGE_USAGE, PAGE_REMINDERS, PAGE_FISH, PAGE_COUNT } display_page_t;
 
 /* 与 Mac 共用的 BLE 服务、状态写入和按钮通知 UUID。 */
 static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(0xb0,0x7b,0x82,0x94,0xd5,0x45,0x8a,0xa9,0x3a,0x4e,0xf5,0xa5,0x01,0x00,0xe8,0xd9);
@@ -77,6 +78,8 @@ static uint8_t last_packet[20] = {1, 0, STATE_OFFLINE, 255, 255, 255, 255, 255};
 static atomic_uint reminder_id;
 static atomic_uint read_reminder_id;
 static atomic_uchar event_button;
+/* 投喂次数只由按键任务修改，上限 999，避免无限增长。 */
+static uint16_t fish_feed_count;
 /* 记录当前 BLE 链路阶段，供顶部状态栏区分未连接、配对中和已连接。 */
 static atomic_uchar link_phase;
 /* 长按反馈只显示两秒，不改变页面或标记提醒已读。 */
@@ -426,7 +429,7 @@ static void power_off(void)
     esp_deep_sleep_start();
 }
 
-/* 三键去抖后执行本机翻页或提醒已读，同时保留 BLE 按键通知。 */
+/* 三键去抖后执行翻页、提醒已读或投喂，同时保留 BLE 按键通知。 */
 static void button_task(void *unused)
 {
     const gpio_num_t pins[] = {GPIO_NUM_3, GPIO_NUM_4, GPIO_NUM_0};
@@ -465,6 +468,18 @@ static void button_task(void *unused)
                     bool forward = i != 0;
                     if (i == 0) next_page = (display_page_t)((page + PAGE_COUNT - 1) % PAGE_COUNT);
                     else if (i == 2) next_page = (display_page_t)((page + 1) % PAGE_COUNT);
+                    else if (page == PAGE_FISH) {
+                        uint16_t next_count = fish_feed_count < 999 ? fish_feed_count + 1 : 999;
+                        if (next_count != fish_feed_count) {
+                            nvs_handle_t fish_store;
+                            ESP_ERROR_CHECK(nvs_open("box0_fish", NVS_READWRITE, &fish_store));
+                            ESP_ERROR_CHECK(nvs_set_u16(fish_store, "feeds", next_count));
+                            ESP_ERROR_CHECK(nvs_commit(fish_store));
+                            nvs_close(fish_store);
+                            fish_feed_count = next_count;
+                        }
+                        box0_ui_feed_fish(fish_feed_count);
+                    }
                     else if (page != PAGE_REMINDERS) next_page = PAGE_REMINDERS;
                     else if (atomic_load(&latest_state) == STATE_WAITING || atomic_load(&latest_state) == STATE_APPROVAL) { box0_audio_cancel(); atomic_store(&reminder_read, true); atomic_store(&read_reminder_id, atomic_load(&reminder_id)); atomic_store(&event_button, 0); }
                     if (next_page != page) {
@@ -500,6 +515,13 @@ static void button_task(void *unused)
 void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
+    nvs_handle_t fish_store;
+    ESP_ERROR_CHECK(nvs_open("box0_fish", NVS_READWRITE, &fish_store));
+    esp_err_t fish_result = nvs_get_u16(fish_store, "feeds", &fish_feed_count);
+    nvs_close(fish_store);
+    if (fish_result == ESP_ERR_NVS_NOT_FOUND) fish_feed_count = 0;
+    else ESP_ERROR_CHECK(fish_result);
+    if (fish_feed_count > 999) abort();
     state_queue = xQueueCreate(1, sizeof(display_data_t));
     quota_queue = xQueueCreate(1, 32);
     provenance_queue = xQueueCreate(1, 13);
@@ -510,6 +532,7 @@ void app_main(void)
     if (!state_queue || !quota_queue || !provenance_queue) abort();
     init_display();
     box0_ui_init(panel_io, panel);
+    box0_ui_set_fish_progress(fish_feed_count);
     box0_power_init();
     box0_audio_init();
     if (xTaskCreate(display_task, "box0_display", 4096, NULL, 5, NULL) != pdPASS) abort();
