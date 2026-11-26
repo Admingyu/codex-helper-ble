@@ -1,149 +1,121 @@
 #!/usr/bin/env python3
-"""Generate crisp RGB565/ARGB8888 LVGL aquarium assets and a 240x240 preview.
+"""Pack approved ImageGen artwork as LVGL indexed images; no generation API needed.
 
 Run: python3 firmware/generate_fish_assets.py
-Requires Pillow. The generated header and PNG are committed with the firmware.
+Input PNGs live in firmware/assets/aquarium. Requires Pillow.
 """
-
 from pathlib import Path
-
-from PIL import Image, ImageDraw
-
+from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent
-ASSETS = ROOT / "assets"
+ASSETS = ROOT / 'assets' / 'aquarium'
+SIZES = ((64, 48), (40, 30), (24, 18))
 
 
-def make_background():
-    """Paint an isometric room with darker side walls and a lit gravel floor."""
-    image = Image.new("RGB", (120, 92), "#061824")
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, 119, 91), fill="#071620")
-    draw.polygon([(0, 0), (20, 8), (20, 63), (0, 82)], fill="#0b2935")
-    draw.polygon([(119, 0), (99, 8), (99, 63), (119, 82)], fill="#0b2935")
-    draw.rectangle((20, 8, 99, 62), fill="#0b3542")
-    for y in range(9, 62, 8):
-        draw.line((21, y, 98, y), fill="#10434c")
-    for x in range(29, 99, 12):
-        draw.line((x, 10, x, 60), fill="#0d3a46")
-    draw.polygon([(0, 82), (20, 63), (99, 63), (119, 82), (119, 91), (0, 91)], fill="#28414a")
-    for i in range(7):
-        y = 64 + i * 4
-        inset = max(0, 20 - i * 4)
-        draw.line((inset, y, 119 - inset, y), fill="#34545a" if i % 2 else "#314b52")
-    for x in range(10, 120, 14):
-        draw.line((x, 64, max(0, x - 19), 91), fill="#3b5b5d")
-    draw.line((0, 0, 20, 8, 99, 8, 119, 0), fill="#287082", width=2)
-    draw.line((20, 8, 20, 63, 0, 82), fill="#205b6b", width=2)
-    draw.line((99, 8, 99, 63, 119, 82), fill="#205b6b", width=2)
-    draw.line((20, 63, 99, 63), fill="#4b8b90", width=2)
-    draw.line((0, 81, 119, 81), fill="#74a69b")
-    for x, y in [(32, 20), (70, 17), (85, 29), (44, 42), (92, 50), (14, 29)]:
-        draw.rectangle((x, y, x + 1, y + 1), fill="#368896")
-    for x, y in [(8, 86), (23, 79), (35, 88), (55, 73), (74, 84), (102, 77), (115, 89)]:
-        draw.rectangle((x, y, x + 2, y + 1), fill="#77927b")
-    draw.polygon([(46, 65), (49, 58), (54, 59), (58, 65)], fill="#193d4a")
-    draw.polygon([(57, 66), (64, 61), (70, 64), (72, 67)], fill="#173945")
-    return image
-
-
-def make_fish(colors, tail_up):
-    """Draw a shaded 26x16 fish; the tail pose alternates while swimming."""
-    outline, dark, body, light = colors
-    image = Image.new("RGBA", (26, 16), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    tail = [(2, 8), (0, 3 if tail_up else 5), (6, 6), (6, 10), (0, 13 if tail_up else 11)]
-    draw.polygon(tail, fill=outline)
-    draw.polygon([(2, 8), (1, 5 if tail_up else 6), (7, 8), (1, 11 if tail_up else 10)], fill=dark)
-    draw.polygon([(4, 6), (9, 3), (17, 3), (23, 6), (25, 8), (22, 11), (16, 13), (9, 12), (4, 10)], fill=outline)
-    draw.polygon([(6, 6), (10, 4), (17, 4), (22, 6), (23, 8), (21, 10), (16, 11), (9, 10), (6, 9)], fill=body)
-    draw.polygon([(9, 5), (14, 3), (18, 4), (16, 6)], fill=dark)
-    draw.line((8, 7, 18, 5), fill=light, width=2)
-    draw.line((10, 10, 18, 10), fill=dark, width=2)
-    draw.rectangle((20, 6, 21, 7), fill="#091b25")
-    draw.point((20, 6), fill="#ffffff")
-    return image
-
-
-def make_plant():
-    """Paint a foreground plant that occludes fish to reinforce depth."""
-    image = Image.new("RGBA", (20, 42), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    for points, shade in [
-        ([(10, 41), (7, 29), (3, 23), (2, 12), (5, 18), (7, 24), (11, 41)], "#125a59"),
-        ([(10, 41), (10, 23), (14, 14), (16, 5), (17, 17), (13, 28), (12, 41)], "#207d68"),
-        ([(10, 41), (6, 33), (1, 30), (0, 23), (5, 28), (11, 36)], "#269a72"),
-        ([(12, 40), (14, 30), (18, 25), (19, 19), (16, 25), (11, 36)], "#37aa77"),
-    ]:
-        draw.polygon(points, fill=shade)
-    draw.line((10, 40, 10, 19), fill="#74c28a", width=2)
-    draw.rectangle((6, 39, 14, 41), fill="#476659")
-    return image
-
-
-def emit_image(name, image, lines):
-    """Write a constant LVGL descriptor with native RGB565 or BGRA pixel bytes."""
-    transparent = image.mode == "RGBA"
-    data = bytearray()
-    pixels = image.load()
+def emit(name, image, bits, lines):
+    """Quantize one image to BGRA palette + packed I4/I8 bytes used by LVGL."""
+    count = 1 << bits
+    rgba = image.convert('RGBA')
+    # Reserve index zero for transparency; avoid counting transparent RGB in the palette.
+    visible = Image.new('RGB', rgba.size)
+    visible.paste(rgba.convert('RGB'), mask=rgba.getchannel('A'))
+    quantized = visible.quantize(colors=count - 1, method=Image.Quantize.MEDIANCUT,
+                                 dither=Image.Dither.NONE)
+    colors = quantized.getpalette()[:(count - 1) * 3]
+    palette = bytearray((0, 0, 0, 0))
+    for i in range(count - 1):
+        red, green, blue = colors[i * 3:i * 3 + 3]
+        palette.extend((blue, green, red, 255))
+    data = bytearray(palette)
+    indices = list(quantized.tobytes())
+    alpha = rgba.getchannel('A').tobytes()
+    indices = [index + 1 if a >= 50 else 0 for index, a in zip(indices, alpha)]
     for y in range(image.height):
-        for x in range(image.width):
-            pixel = pixels[x, y]
-            if transparent:
-                red, green, blue, alpha = pixel
-                data.extend((blue, green, red, alpha))
-            else:
-                red, green, blue = pixel
-                rgb565 = ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3)
-                data.extend((rgb565 & 255, rgb565 >> 8))
-    lines.append(f"/* {name}: {image.width}x{image.height} {'ARGB8888' if transparent else 'RGB565'} pixel art. */")
-    lines.append(f"static const uint8_t {name}_data[] = {{")
+        row = indices[y * image.width:(y + 1) * image.width]
+        if bits == 8:
+            data.extend(row)
+        else:
+            data.extend((row[x] << 4) | (row[x + 1] if x + 1 < len(row) else 0)
+                        for x in range(0, len(row), 2))
+    lines.append(f'/* {name}: {image.width}x{image.height}, indexed {bits}-bit palette. */')
+    lines.append(f'static const uint8_t {name}_data[] = {{')
     for offset in range(0, len(data), 24):
-        lines.append("    " + ", ".join(f"0x{value:02x}" for value in data[offset:offset + 24]) + ",")
-    lines.append("};")
-    lines.append(
-        f"static const lv_image_dsc_t {name} = {{\n"
-        f"    .header = {{.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_{'ARGB8888' if transparent else 'RGB565'}, "
-        f".w = {image.width}, .h = {image.height}, .stride = {image.width * (4 if transparent else 2)}}},\n"
-        f"    .data_size = sizeof({name}_data), .data = {name}_data,\n}};"
-    )
+        lines.append('    ' + ','.join(f'0x{x:02x}' for x in data[offset:offset + 24]) + ',')
+    lines.extend(['};', f'static const lv_image_dsc_t {name} = {{',
+                  f'    .header = {{.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_I{bits}, '
+                  f'.w = {image.width}, .h = {image.height}, .stride = {(image.width * bits + 7) // 8}}},',
+                  f'    .data_size = sizeof({name}_data), .data = {name}_data,', '};'])
+    # Reconstruct the exact quantized representation for preview/QA.
+    output = Image.new('RGBA', image.size)
+    output.putdata([tuple(palette[i * 4 + j] for j in (2, 1, 0, 3)) for i in indices])
+    return output
 
 
 def main():
-    """Build reproducible firmware resources plus a visual reference PNG."""
-    ASSETS.mkdir(exist_ok=True)
-    backdrop = make_background()
-    plant = make_plant()
-    palettes = [
-        ("#51251f", "#a34d30", "#ed9351", "#ffe1a0"),
-        ("#1a3448", "#246884", "#5ac4c6", "#c2f4dd"),
-        ("#412443", "#92548b", "#d997b7", "#ffd6df"),
-    ]
-    lines = ["/* Generated by firmware/generate_fish_assets.py. Run: python3 firmware/generate_fish_assets.py */",
-             "#pragma once", "#include \"lvgl.h\""]
-    emit_image("box0_tank_backdrop", backdrop, lines)
-    emit_image("box0_tank_plant", plant, lines)
-    fish = []
-    for species, palette in enumerate(palettes):
-        frames = []
-        for frame in range(2):
-            right = make_fish(palette, frame == 0)
-            left = right.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            emit_image(f"box0_fish_{species}_{frame}_right", right, lines)
-            emit_image(f"box0_fish_{species}_{frame}_left", left, lines)
-            frames.append(right)
-        fish.append(frames[0])
-    (ROOT / "main" / "box0_fish_assets.h").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    preview = Image.new("RGB", (240, 240), "#08404b")
-    preview.paste(backdrop.resize((240, 184), Image.Resampling.NEAREST), (0, 28))
-    for sprite, position, size in zip(fish, [(52, 90), (145, 114), (90, 145)], [(52, 32), (39, 24), (31, 20)]):
-        enlarged = sprite.resize(size, Image.Resampling.NEAREST)
-        preview.paste(enlarged, position, enlarged)
-    enlarged_plant = plant.resize((40, 84), Image.Resampling.NEAREST)
-    preview.paste(enlarged_plant, (14, 127), enlarged_plant)
-    preview.paste(enlarged_plant, (190, 130), enlarged_plant)
-    preview.save(ASSETS / "fish_tank_preview.png")
+    """Slice the 8x3 atlas, normalize poses without stretching, and pack resources."""
+    background = Image.open(ASSETS / 'background-source.png').convert('RGB').resize((240, 184), Image.Resampling.LANCZOS)
+    atlas = Image.open(ASSETS / 'fish-atlas-source.png').convert('RGBA')
+    if atlas.size != (2048, 768) or atlas.getchannel('A').getextrema()[0] != 0:
+        raise ValueError('Expected a transparent 2048x768 atlas with 8 columns and 3 rows')
+    lines = ['/* Generated: python3 firmware/generate_fish_assets.py */', '#pragma once', '#include "lvgl.h"']
+    backdrop = emit('box0_tank_backdrop', background, 8, lines)
+    all_frames = []
+    for species, (width, height) in enumerate(SIZES):
+        cells = [atlas.crop((col * 256, species * 256, (col + 1) * 256, (species + 1) * 256)) for col in range(8)]
+        # Use a single scale for every pose so turning foreshortens rather than expanding.
+        bounds = [cell.getchannel('A').point(lambda a: 255 if a >= 50 else 0).getbbox() for cell in cells]
+        if any(box is None for box in bounds):
+            raise ValueError(f'Missing sprite in row {species}')
+        scale = min((width - 2) / max(b[2] - b[0] for b in bounds),
+                    (height - 2) / max(b[3] - b[1] for b in bounds))
+        poses = []
+        for cell, box in zip(cells, bounds):
+            sprite = cell.crop(box)
+            sprite = sprite.resize((max(1, round(sprite.width * scale)), max(1, round(sprite.height * scale))), Image.Resampling.LANCZOS)
+            frame = Image.new('RGBA', (width, height))
+            frame.alpha_composite(sprite, ((width - sprite.width) // 2, (height - sprite.height) // 2))
+            poses.append(frame)
+        # 0..3 right swim, 4..7 left swim, 8..11 genuine turn views.
+        frames = poses[:4] + [ImageOps.mirror(pose) for pose in poses[:4]] + poses[4:]
+        # Trim transparent margins before packing; keep a one-pixel transparent guard.
+        # This saves Flash without reducing color precision or visible fish detail.
+        packed = []
+        for i, frame in enumerate(frames):
+            box = frame.getchannel('A').point(lambda a: 255 if a >= 50 else 0).getbbox()
+            frame = frame.crop((max(0, box[0] - 1), max(0, box[1] - 1),
+                                min(width, box[2] + 1), min(height, box[3] + 1)))
+            packed.append(emit(f'box0_fish_{species}_{i}', frame, 4, lines))
+        all_frames.append(packed)
+    lines.append('/* Per-species swim-right, swim-left and turning frame descriptors. */')
+    lines.append('static const lv_image_dsc_t *const box0_fish_frames[3][12] = {')
+    for species in range(3):
+        lines.append('    {' + ','.join(f'&box0_fish_{species}_{i}' for i in range(12)) + '},')
+    lines.append('};')
+    (ROOT / 'main' / 'box0_fish_assets.h').write_text('\n'.join(lines) + '\n')
+    backdrop.save(ASSETS / 'background.png')
+    contact = Image.new('RGBA', (64 * 12, 56 * 3))
+    for species, frames in enumerate(all_frames):
+        for i, frame in enumerate(frames):
+            frame.save(ASSETS / f'fish-{species}-{i:02d}.png')
+            contact.alpha_composite(frame, (i * 64 + (64 - frame.width) // 2, species * 56))
+    contact.save(ASSETS / 'animation-frames.png')
+    preview = Image.new('RGBA', (240, 240), '#081018')
+    preview.alpha_composite(backdrop, (0, 28))
+    for species, xy in enumerate(((55, 100), (146, 76), (67, 62))):
+        preview.alpha_composite(all_frames[species][0], xy)
+    preview.convert('RGB').save(ROOT / 'assets' / 'fish_tank_preview.png')
+    animation = []
+    for index in range(32):
+        canvas = backdrop.copy()
+        # Show a slow crossing and a real reversal; firmware uses the motion model.
+        frame_index = index % 4 if index < 12 else (8 + (index - 12) // 2 if index < 20 else 4 + index % 4)
+        for species, frames in enumerate(all_frames):
+            x = (38 + species * 44 + min(index, 32 - index) * 2)
+            frame = frames[frame_index]
+            canvas.alpha_composite(frame, (x - frame.width // 2, 64 + species * 32 - frame.height // 2))
+        animation.append(canvas.convert('RGB'))
+    animation[0].save(ASSETS / 'animation-preview.gif', save_all=True, append_images=animation[1:], duration=110, loop=0, disposal=2)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
