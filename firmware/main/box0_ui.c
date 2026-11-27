@@ -11,8 +11,10 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #include "box0_font.h"
-#include "box0_fish_assets.h"
-#include "box0_fish_motion.h"
+#include "box0_aquarium.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 
 #define UI_WIDTH 240
 #define UI_HEIGHT 240
@@ -23,8 +25,6 @@
 #define MOTION_MS 220
 #define PAGE_DOTS_Y 231
 #define NORMAL_PAGE_COUNT 4
-#define FISH_COUNT 3
-#define BUBBLE_COUNT 4
 
 /* Keep each animated label's resting position stable between model updates. */
 typedef struct {
@@ -115,16 +115,13 @@ typedef struct {
     lv_obj_t *reminder_read;
     lv_obj_t *reminder_card;
     lv_obj_t *pairing_passkey;
-    lv_obj_t *fish[FISH_COUNT];
-    lv_obj_t *fish_bubbles[BUBBLE_COUNT];
-    lv_obj_t *fish_pellet;
+    lv_obj_t *aquarium_image;
     lv_obj_t *fish_feed_label;
-    box0_fish_motion_t fish_motion[FISH_COUNT];
-    uint8_t fish_last_frame[FISH_COUNT];
+    lv_image_dsc_t aquarium_descriptor;
+    uint16_t *aquarium_pixels;
+    box0_aquarium_t aquarium;
     uint32_t fish_last_tick;
     uint16_t fish_feed_count;
-    float fish_feeding_seconds;
-    float fish_bubble_clock;
     label_motion_t status_value_motion;
     label_motion_t status_hint_motion;
     label_motion_t window_motion;
@@ -647,94 +644,63 @@ static void pulse_alert_card(void)
     lv_anim_start(&animation);
 }
 
-/* Advance steering and frame selection at 25 Hz, only while the aquarium is visible. */
+/* Request 25 Hz while visible; measure renderer wall time and actual callback cadence. */
 static void fish_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
+    /* Timing includes the interval between scene callbacks, exposing LVGL/flush scheduling stalls. */
+    static uint64_t total_us, interval_total;
+    static uint32_t peak_us, frames, intervals, interval_peak;
+    static int64_t previous_start;
     uint32_t now = lv_tick_get();
     float dt = (now - ui.fish_last_tick) / 1000.0f;
     ui.fish_last_tick = now;
-    if (ui.page != 3 || ui.pairing_visible || dt <= 0) return;
-    if (dt > .1f) dt = .1f; /* Do not jump after a blocked render or a page transition. */
-    /* Four staggered particles rise behind the fish, with quiet gaps between emissions.
-     * Keep the clock bounded so long sessions retain sub-pixel movement precision.
-     * All periods divide 1008 seconds, so wrapping does not interrupt a particle's flight.
-     */
-    ui.fish_bubble_clock = fmodf(ui.fish_bubble_clock + dt, 1008);
-    for (unsigned i = 0; i < BUBBLE_COUNT; ++i) {
-        float age = fmodf(ui.fish_bubble_clock + i * 3.7f, 12 + i * 2);
-        float flight = 9 + i * .5f;
-        lv_obj_set_hidden(ui.fish_bubbles[i], age >= flight);
-        if (age >= flight) continue;
-        float x = (i % 2 ? 190 : 46) + (i / 2) * 7 + sinf(age * 1.8f + i) * 2;
-        float y = 196 - age / flight * 158;
-        float fade = fminf(1, fminf(age / .5f, (flight - age) / 1.6f));
-        lv_obj_set_pos(ui.fish_bubbles[i], (int)x, (int)y);
-        lv_obj_set_style_opa(ui.fish_bubbles[i], (lv_opa_t)(fade * 155), 0);
+    if (ui.page != 3 || ui.pairing_visible || dt <= 0) {
+        previous_start = 0;
+        total_us = 0; interval_total = 0; peak_us = 0; frames = 0; intervals = 0; interval_peak = 0;
+        return;
     }
-    bool feeding = ui.fish_feeding_seconds > 0;
-    float food_y = 54 + fminf(46, (8 - ui.fish_feeding_seconds) * 12);
-    static const uint16_t thresholds[FISH_COUNT] = {0, 6, 15};
-    for (unsigned i = 0; i < FISH_COUNT; ++i) {
-        bool visible = ui.fish_feed_count >= thresholds[i];
-        lv_obj_set_hidden(ui.fish[i], !visible);
-        if (!visible) continue;
-        box0_fish_motion_t *fish = &ui.fish_motion[i];
-        box0_fish_motion_step(fish, dt, feeding, 120, food_y);
-        if (fish->frame != ui.fish_last_frame[i]) {
-            lv_image_set_src(ui.fish[i], box0_fish_frames[i][fish->frame]);
-            ui.fish_last_frame[i] = fish->frame;
-        }
-        const lv_image_dsc_t *frame = box0_fish_frames[i][fish->frame];
-        const unsigned scale = 256; /* Frames are authored at their final LCD pixel sizes. */
-        lv_obj_set_pos(ui.fish[i], (int)(fish->x - frame->header.w * scale / 512.0f),
-                       (int)(fish->y - frame->header.h * scale / 512.0f));
-        // The mouth, rather than the sprite origin, must reach the pellet before it disappears.
-        float mouth_x = fish->x + fish->direction * fish->half_width * .65f;
-        if (feeding && !fish->turning && fabsf(mouth_x - 120) < 9 && fabsf(fish->y - food_y) < 9) {
-            ui.fish_feeding_seconds = 0;
-            feeding = false;
-        }
+    if (dt > .1f) dt = .1f;
+    int64_t start = esp_timer_get_time();
+    if (previous_start) {
+        uint32_t interval = (uint32_t)(start - previous_start);
+        interval_total += interval;
+        ++intervals;
+        if (interval > interval_peak) interval_peak = interval;
     }
-    if (ui.fish_feeding_seconds > 0) {
-        ui.fish_feeding_seconds = fmaxf(0, ui.fish_feeding_seconds - dt);
-        lv_obj_set_pos(ui.fish_pellet, 118, (int)food_y - 2);
+    previous_start = start;
+    box0_aquarium_render(&ui.aquarium, ui.aquarium_pixels, dt, ui.fish_feed_count);
+    lv_obj_invalidate(ui.aquarium_image);
+    uint32_t elapsed = (uint32_t)(esp_timer_get_time() - start);
+    total_us += elapsed;
+    if (elapsed > peak_us) peak_us = elapsed;
+    if (++frames == 60) {
+        ESP_LOGI("aquarium", "scene render avg=%lu us peak=%lu us interval_us=%lu interval_peak_us=%lu free_heap=%u",
+                 (unsigned long)(total_us / frames), (unsigned long)peak_us,
+                 (unsigned long)(intervals ? interval_total / intervals : 0), (unsigned long)interval_peak,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+        total_us = 0; interval_total = 0; peak_us = 0; frames = 0; intervals = 0; interval_peak = 0;
     }
-    lv_obj_set_hidden(ui.fish_pellet, ui.fish_feeding_seconds <= 0);
 }
 
-/* Use the approved glass-and-caustics background with independently animated residents. */
+/* Display the CPU-composited RGB565 layer, retaining the shared top bar and feeding footer. */
 static void create_fish_tank(void)
 {
     lv_obj_t *screen = ui.screen[3];
-    lv_obj_t *background = lv_image_create(screen);
-    lv_image_set_src(background, &box0_tank_backdrop);
-    lv_obj_set_pos(background, 0, 28);
-    /* Native 1–3 px bubbles need no bitmap frames or additional animation timers. */
-    static const uint8_t bubble_sizes[BUBBLE_COUNT] = {2, 3, 1, 2};
-    for (unsigned i = 0; i < BUBBLE_COUNT; ++i) {
-        lv_obj_t *bubble = lv_obj_create(screen);
-        ui.fish_bubbles[i] = bubble;
-        lv_obj_remove_style_all(bubble);
-        lv_obj_set_size(bubble, bubble_sizes[i], bubble_sizes[i]);
-        lv_obj_set_style_radius(bubble, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(bubble, 1, 0);
-        lv_obj_set_style_border_color(bubble, ui_color(0xaedf), 0);
-        lv_obj_set_hidden(bubble, true);
-    }
-    for (unsigned i = 0; i < FISH_COUNT; ++i) {
-        box0_fish_motion_init(&ui.fish_motion[i], i);
-        ui.fish_last_frame[i] = UINT8_MAX;
-        ui.fish[i] = lv_image_create(screen);
-        lv_image_set_src(ui.fish[i], box0_fish_frames[i][0]);
-        lv_image_set_pivot(ui.fish[i], 0, 0);
-        lv_image_set_antialias(ui.fish[i], false);
-        lv_obj_set_pos(ui.fish[i], (int)ui.fish_motion[i].x - box0_fish_frames[i][0]->header.w / 2,
-                       (int)ui.fish_motion[i].y - box0_fish_frames[i][0]->header.h / 2);
-        lv_obj_set_hidden(ui.fish[i], i != 0);
-    }
-    ui.fish_pellet = make_rect(screen, 118, 52, 4, 4, 0xfcc0, 0);
-    lv_obj_set_hidden(ui.fish_pellet, true);
+    ui.aquarium_pixels = heap_caps_malloc(BOX0_AQUARIUM_PIXELS * sizeof(uint16_t), MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(ui.aquarium_pixels ? ESP_OK : ESP_ERR_NO_MEM);
+    box0_aquarium_init(&ui.aquarium);
+    box0_aquarium_render(&ui.aquarium, ui.aquarium_pixels, 0, 0);
+    ui.aquarium_descriptor = (lv_image_dsc_t){
+        .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+                   .w = BOX0_AQUARIUM_WIDTH, .h = BOX0_AQUARIUM_HEIGHT,
+                   .stride = BOX0_AQUARIUM_WIDTH * sizeof(uint16_t)},
+        .data_size = BOX0_AQUARIUM_PIXELS * sizeof(uint16_t),
+        .data = (const uint8_t *)ui.aquarium_pixels,
+    };
+    ui.aquarium_image = lv_image_create(screen);
+    lv_image_set_src(ui.aquarium_image, &ui.aquarium_descriptor);
+    lv_obj_set_pos(ui.aquarium_image, 0, 28);
     ui.fish_feed_label = make_label(screen, "投喂 0", 18, 211, 100, 0xffe0);
     make_label(screen, "中键投喂", 120, 211, 104, 0xffe0);
     ui.fish_last_tick = lv_tick_get();
@@ -905,7 +871,8 @@ void box0_ui_init(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel)
     const lvgl_port_display_cfg_t display_cfg = {
         .io_handle = io,
         .panel_handle = panel,
-        .buffer_size = UI_WIDTH * UI_HEIGHT / 10,
+        /* Two 48-row DMA buffers: four parts per aquarium frame instead of eight. */
+        .buffer_size = UI_WIDTH * UI_HEIGHT / 5,
         .double_buffer = true,
         .hres = UI_WIDTH,
         .vres = UI_HEIGHT,
@@ -950,10 +917,6 @@ void box0_ui_set_fish_progress(uint16_t feed_count)
     lvgl_port_lock(0);
     ui.fish_feed_count = feed_count;
     lv_label_set_text_fmt(ui.fish_feed_label, "投喂 %u", (unsigned)feed_count);
-    for (unsigned i = 1; i < FISH_COUNT; ++i) {
-        bool visible = feed_count >= (i == 1 ? 6 : 15);
-        lv_obj_set_hidden(ui.fish[i], !visible);
-    }
     lvgl_port_unlock();
 }
 
@@ -962,9 +925,7 @@ void box0_ui_feed_fish(uint16_t feed_count)
 {
     box0_ui_set_fish_progress(feed_count);
     lvgl_port_lock(0);
-    ui.fish_feeding_seconds = 8;
-    lv_obj_set_pos(ui.fish_pellet, 118, 52);
-    lv_obj_set_hidden(ui.fish_pellet, false);
+    box0_aquarium_feed(&ui.aquarium);
     lvgl_port_unlock();
 }
 

@@ -25,3 +25,10 @@ CONFIG_CODEC_TAS5805M_SUPPORT=n
 CONFIG_CODEC_ZL38063_SUPPORT=n
 
 CONFIG_BOX0_DEBUG_SILENT=y
+
+# The animated CPU compositor uses the ESP32-S3's supported 240 MHz operating point.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# esp_lvgl_port performs two one-tick yields per loop; 1 ms ticks avoid a 20 ms floor.
+CONFIG_FREERTOS_HZ=1000

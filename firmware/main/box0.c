@@ -150,10 +150,13 @@ static void display_task(void *unused)
                 presented_reminder = next.reminder_id;
                 presented_session = next.session_id;
                 atomic_store(&reminder_read, next.reminder_id != 0 && next.reminder_id == atomic_load(&read_reminder_id));
+#ifndef BOX0_AQUARIUM_UI_BENCHMARK
+                /* Automated UI replay stays on the measured page while model traffic continues. */
                 if (atomic_load(&active_page) != PAGE_REMINDERS) {
                     atomic_store(&active_page, PAGE_REMINDERS);
                     box0_ui_set_page(PAGE_REMINDERS, true);
                 }
+#endif
                 if (!atomic_load(&reminder_read)) box0_audio_notify();
             }
         }
@@ -514,6 +517,12 @@ static void button_task(void *unused)
 /* 主入口先初始化硬件，再启动显示与 BLE；NVS 异常直接报告，不自动擦除。 */
 void app_main(void)
 {
+#ifdef BOX0_AQUARIUM_BENCHMARK
+    /* A benchmark build runs the exact renderer without unrelated peripherals or NVS writes. */
+    extern void box0_aquarium_run_benchmark(void);
+    box0_aquarium_run_benchmark();
+    return;
+#endif
     ESP_ERROR_CHECK(nvs_flash_init());
     nvs_handle_t fish_store;
     ESP_ERROR_CHECK(nvs_open("box0_fish", NVS_READWRITE, &fish_store));
@@ -533,6 +542,12 @@ void app_main(void)
     init_display();
     box0_ui_init(panel_io, panel);
     box0_ui_set_fish_progress(fish_feed_count);
+#ifdef BOX0_AQUARIUM_UI_BENCHMARK
+    /* Exercise all three residents in the UI only; never write benchmark progress to NVS. */
+    box0_ui_set_fish_progress(15);
+    atomic_store(&active_page, PAGE_FISH);
+    box0_ui_set_page(PAGE_FISH, true);
+#endif
     box0_power_init();
     box0_audio_init();
     if (xTaskCreate(display_task, "box0_display", 4096, NULL, 5, NULL) != pdPASS) abort();

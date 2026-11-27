@@ -59,6 +59,9 @@ void box0_fish_motion_step(box0_fish_motion_t *fish, float dt, bool feeding,
         fish->turning = true;
         fish->turn_clock = 0;
     }
+    // Tail frequency rises with forward speed; idle fish still move their fins slowly.
+    fish->swim_clock += dt * (3 + fish->speed * .21f);
+    if (fish->swim_clock >= 4) fish->swim_clock = fmodf(fish->swim_clock, 4);
     if (fish->turning) {
         fish->turn_clock += dt;
         fish->speed += (0 - fish->speed) * dt / (.16f + dt);
@@ -83,8 +86,5 @@ void box0_fish_motion_step(box0_fish_motion_t *fish, float dt, bool feeding,
     fish->x += fish->direction * fish->speed * dt;
     fish->y += fmaxf(-7 * dt, fminf(7 * dt, dy * dt * .8f));
     fish->x = fmaxf(12 + fish->half_width, fminf(228 - fish->half_width, fish->x));
-    // Tail frequency rises with forward speed; idle fish still move their fins slowly.
-    fish->swim_clock += dt * (3 + fish->speed * .21f);
-    if (fish->swim_clock >= 4) fish->swim_clock = fmodf(fish->swim_clock, 4);
     fish->frame = (fish->direction > 0 ? 0 : 4) + (unsigned)fish->swim_clock;
 }
