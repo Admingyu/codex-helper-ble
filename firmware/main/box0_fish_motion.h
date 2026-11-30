@@ -3,14 +3,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* One resident's center, waypoint, eased speed and animation clocks, in pixels/seconds. */
+/* One resident's steering and pose. Heading is 0 right, 2 frontal, 4 left. */
 typedef struct {
     float x, y, target_x, target_y;
-    float speed, swim_clock, turn_clock, time;
+    float speed, vertical_speed, heading, swim_clock, turn_clock, time;
     float cruise_speed, half_width;
     uint32_t random_state;
     int direction;
-    uint8_t frame;
     bool turning;
     bool feeding;
 } box0_fish_motion_t;

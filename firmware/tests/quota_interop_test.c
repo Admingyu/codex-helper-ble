@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 
-/* 按消息组读取 Swift 实际分片；每组正文都由固件同一组包器重组后核对。 */
+/* 运行 bash tools/check_quota_interop.sh，由固件组包器重组并核对 Swift 的实际分片。 */
 int main(void)
 {
     box0_assembly_t assembly = {0};
@@ -38,30 +38,30 @@ int main(void)
             assert(bytes[12] == 2 && bytes[13] == 20);
             assert(bytes[14] == 0 && bytes[17] == 0);
             assert(bytes[18] == 0x60 && bytes[19] == 0x27);
-        } else if (checked == 1 || checked == 2) {
+        } else if (checked >= 1 && checked <= 3) {
             const unsigned char *bytes = assembly.bytes;
             uint32_t session = (uint32_t)bytes[2] | ((uint32_t)bytes[3] << 8)
                 | ((uint32_t)bytes[4] << 16) | ((uint32_t)bytes[5] << 24);
-            assert(expected_length == 426 && bytes[0] == 2 && bytes[1] == checked - 1);
+            assert(expected_length == 426 && bytes[0] == 2 && bytes[1] == (checked == 1 ? 0 : 1));
             assert(session == 0x12345678);
-            if (checked == 1) assert(bytes[6] == 0 && bytes[7] == 0 && bytes[8] == 0 && bytes[9] == 0);
+            if (checked < 3) assert(bytes[6] == 0 && bytes[7] == 0 && bytes[8] == 0 && bytes[9] == 0);
             else assert(bytes[6] == 0x89 && bytes[7] == 0x67 && bytes[8] == 0x45 && bytes[9] == 0x23);
             bool has_ink = false;
             for (unsigned i = 10; i < expected_length; ++i) has_ink |= bytes[i] != 0;
             assert(has_ink);
-        } else if (checked == 3) {
+        } else if (checked == 4) {
             bool is_read = false;
             assert(expected_length == 10 && box0_decode_read_state(assembly.bytes, expected_length,
                 0x12345678, 0x23456789, &is_read) && is_read);
             assert(!box0_decode_read_state(assembly.bytes, expected_length, 1, 2, &is_read));
-        } else if (checked == 4) {
+        } else if (checked == 5) {
             assert(expected_length == 13 && assembly.bytes[0] == 4);
         } else {
             assert(!"unexpected extra message");
         }
         ++checked;
     }
-    assert(checked == 5);
+    assert(checked == 6);
     puts("Swift to firmware quota and extension interoperability passed");
     return 0;
 }

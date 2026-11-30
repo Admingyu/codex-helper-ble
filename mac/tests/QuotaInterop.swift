@@ -23,6 +23,8 @@ import Foundation
         let reminderID: UInt32 = 0x23456789
         let project = try Box0CaptionMessage.encode(text: "测试项目：BOX0", slot: 0,
             sessionID: sessionID, reminderID: 0)
+        let title = try Box0CaptionMessage.encode(text: "鱼缸动画调试", slot: 1,
+            sessionID: sessionID, reminderID: 0)
         let prompt = try Box0CaptionMessage.encode(text: "BLE 验证：请查看 Codex", slot: 1,
             sessionID: sessionID, reminderID: reminderID)
         var readState = Data([3, 1])
@@ -32,7 +34,7 @@ import Foundation
         }
         let provenance = Data([4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
-        for (index, message) in [quota, project, prompt, readState, provenance].enumerated() {
+        for (index, message) in [quota, project, title, prompt, readState, provenance].enumerated() {
             let identifier = UInt16(42 + index)
             var total = UInt16(message.count).littleEndian
             var littleIdentifier = identifier.littleEndian

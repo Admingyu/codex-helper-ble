@@ -200,27 +200,28 @@ static inline __attribute__((always_inline)) aquarium_color_t fish_view(const aq
     return sample(texture, column.x, y, false);
 }
 
-/* Render a resident with continuous turn blending between profile/oblique/frontal views. */
+/* Project the current heading and pitch around the head, then articulate the body and fins. */
 static void draw_fish(const box0_aquarium_t *scene, uint16_t *pixels, unsigned species)
 {
     const box0_fish_motion_t *fish = &scene->fish[species];
-    float turn = fish->turning ? fminf(1, fish->turn_clock / .72f) : 0;
-    turn = turn * turn * (3 - 2 * turn);
-    float yaw = fish->direction > 0 ? turn * PI : (1 - turn) * PI;
-    bool mirror = yaw > PI / 2;
-    float view_position = (mirror ? PI - yaw : yaw) / (PI / 4);
-    if (view_position > 2) view_position = 2;
+    bool mirror = fish->heading > 2;
+    float view_position = mirror ? 4 - fish->heading : fish->heading;
     unsigned a = (unsigned)view_position, b = a < 2 ? a + 1 : a;
     float crossfade = view_position - a;
     float phase = fish->swim_clock * (PI / 2);
-    float projected_width = aquarium_fish_views[species][0]->width * (.55f + .45f * fabsf(cosf(yaw)));
+    float facing = cosf(fish->heading * (PI / 4));
+    float profile_width = aquarium_fish_views[species][0]->width;
+    float projected_width = profile_width * (.55f + .45f * fabsf(facing));
     float projected_height = aquarium_fish_views[species][a]->height * (1 - crossfade)
                            + aquarium_fish_views[species][b]->height * crossfade;
-    float amplitude = (.8f + fish->speed * .08f) * (species ? .6f : 1);
-    float head_x = fish->x + cosf(yaw) * aquarium_fish_views[species][0]->width * .24f;
-    float head_y = fish->y - 28;
-    // Rasterize only the two projected view bounds, not a symmetric square around the head.
-    // Extra margins cover the maximum tail compression, body wave and fin excursion.
+    float amplitude = (.55f + fish->speed * .10f) * (species ? .6f : 1);
+    float head_offset = facing * profile_width * .24f;
+    float head_x = fish->x + head_offset;
+    float climb = .85f * fish->vertical_speed / (10 + fish->speed);
+    float pitch = facing * fmaxf(-.38f, fminf(.38f, climb));
+    float head_y = fish->y - 28 + pitch * head_offset;
+    // The margin covers tail and fin excursions. Pitch shifts each column's bounds so
+    // the inner loop visits only the tilted silhouette's span, even during steep dives.
     static const float anchor_x[] = {.76f, .69f, .50f};
     static const float anchor_y[] = {.55f, .61f, .65f};
     float ax = mirror && a != 2 ? 1 - anchor_x[a] : anchor_x[a];
@@ -236,24 +237,31 @@ static void draw_fish(const box0_aquarium_t *scene, uint16_t *pixels, unsigned s
     int y1 = (int)ceilf(head_y + (1 - bottom_anchor) * projected_height + 5);
     if (x0 < 0) x0 = 0;
     if (x1 >= WIDTH) x1 = WIDTH - 1;
-    if (y0 < 0) y0 = 0;
-    if (y1 >= HEIGHT) y1 = HEIGHT - 1;
-    float pectoral = .65f * sinf(phase * 2), dorsal = .45f * sinf(phase + 1.4f);
+    float pectoral = (.55f + fish->speed * .025f) * sinf(phase * 2);
+    float dorsal = .45f * sinf(phase + 1.4f);
     float x_scale_a = aquarium_fish_views[species][a]->width / projected_width;
     float x_scale_b = aquarium_fish_views[species][b]->width / projected_width;
     float y_scale_a = aquarium_fish_views[species][a]->height / projected_height;
     float y_scale_b = aquarium_fish_views[species][b]->height / projected_height;
     for (int x = x0; x <= x1; ++x) {
-        fish_column_t first = fish_column(aquarium_fish_views[species][a], a, (x - head_x) * x_scale_a,
+        float dx = x - head_x;
+        float shift = dx * pitch;
+        int row_shift = (int)floorf(shift + .5f);
+        int first_row = y0 + row_shift, last_row = y1 + row_shift;
+        if (first_row < 0) first_row = 0;
+        if (last_row >= HEIGHT) last_row = HEIGHT - 1;
+        float column_head_y = head_y + shift;
+        fish_column_t first = fish_column(aquarium_fish_views[species][a], a, dx * x_scale_a,
                                           phase, amplitude, mirror && a != 2);
         fish_column_t second = {0};
         if (mix_views)
-            second = fish_column(aquarium_fish_views[species][b], b, (x - head_x) * x_scale_b,
+            second = fish_column(aquarium_fish_views[species][b], b, dx * x_scale_b,
                                  phase, amplitude, mirror && b != 2);
-        for (int y = y0; y <= y1; ++y) {
-            aquarium_color_t color = fish_view(aquarium_fish_views[species][a], first, (y - head_y) * y_scale_a, pectoral, dorsal);
-            if (crossfade > .001f) {
-                aquarium_color_t next = fish_view(aquarium_fish_views[species][b], second, (y - head_y) * y_scale_b, pectoral, dorsal);
+        for (int y = first_row; y <= last_row; ++y) {
+            float dy = y - column_head_y;
+            aquarium_color_t color = fish_view(aquarium_fish_views[species][a], first, dy * y_scale_a, pectoral, dorsal);
+            if (mix_views) {
+                aquarium_color_t next = fish_view(aquarium_fish_views[species][b], second, dy * y_scale_b, pectoral, dorsal);
                 color.r += (next.r - color.r) * crossfade;
                 color.g += (next.g - color.g) * crossfade;
                 color.b += (next.b - color.b) * crossfade;

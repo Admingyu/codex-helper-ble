@@ -2,7 +2,7 @@ import AppKit
 
 /// 渲染设备的一行任意语言字幕，避免把整套中文字库存入固件。
 enum Box0CaptionMessage {
-    /// 固定 208×16 像素；过长文字尾部省略，调用方指定项目或提醒槽位。
+    /// 固定 208×16 像素；过长文字尾部省略。槽位 1 用提醒 ID 0 表示会话标题。
     static func encode(text: String, slot: UInt8, sessionID: UInt32, reminderID: UInt32) throws -> Data {
         guard slot < 2,
               let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 208, pixelsHigh: 16,

@@ -28,6 +28,8 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
     private var latestFeedLine: Data?
     private var activeReminderIDs: [UInt32] = []
     private var watchedCaption = UserDefaults.standard.string(forKey: "box0.threadCaption") ?? ""
+    private var watchedTitle = ""
+    private var nextTitleRefresh: TimeInterval = 0
     private var auxiliaryMessages: [Data?] = [nil, nil, nil, nil]
     private var confirmedAuxiliary: [Data?] = [nil, nil, nil, nil]
     private var captionKey = ""
@@ -68,7 +70,7 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
     private var hookReadOffset: UInt64 = 0
     private var hookFileNumber: UInt64 = 0
     private var selectingThread = false
-    private var threadLookups: [String: (caption: String, observable: Bool)] = [:]
+    private var threadLookups: [String: (title: String, caption: String, observable: Bool)] = [:]
     private var notificationAuthorizationRequested = false
     private var lastReminderState: Int?
     private var lastReminderID: UInt32?
@@ -319,7 +321,7 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         setConnectionStatus("设备已忘记，请重新选择")
     }
 
-    /// 从本机只读索引列出最近 50 个未归档聊天；标题只在 Mac 显示，不发送至设备。
+    /// 从本机只读索引列出最近 50 个未归档聊天，选中的聊天才同步字幕。
     @objc private func selectThread() {
         let databaseURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/state_5.sqlite")
         var database: OpaquePointer?
@@ -411,6 +413,7 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         latestFeedState = nil
         activeReminderIDs = []
         watchedThread = nil
+        watchedTitle = ""
         auxiliaryMessages = [nil, nil, nil, nil]
         captionKey = ""
         UserDefaults.standard.removeObject(forKey: "box0.threadCaption")
@@ -423,7 +426,7 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         }
         pendingWrite = Self.encodeSnapshot(sequence: sequence, state: 6, quota: 255, tokens: UInt32.max,
                                             updatedAt: UInt32(Date().timeIntervalSince1970),
-                                            sessionID: currentSessionID, reminderID: 0)
+                                            sessionID: 0, reminderID: 0)
         writePending()
         setStatus("已停止观察")
     }
@@ -469,9 +472,9 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
     }
 
-    /// 查询聊天项目、标题和可观察性；Guardian 与子代理线程不参与自动跟随。
-    private func lookupThread(_ id: String) -> (caption: String, observable: Bool)? {
-        if let cached = threadLookups[id] { return cached }
+    /// 查询聊天的独立标题和项目字幕；刷新读取会从索引获取改名后的标题。
+    private func lookupThread(_ id: String, refresh: Bool = false) -> (title: String, caption: String, observable: Bool)? {
+        if !refresh, let cached = threadLookups[id] { return cached }
         let databaseURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/state_5.sqlite")
         var database: OpaquePointer?
         guard sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
@@ -496,7 +499,7 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         // 临时目录里的测试会话不参与自动跟随，避免设备停留在验证任务上。
         let ephemeral = cwd.hasPrefix("/private/tmp/") || cwd.hasPrefix("/tmp/")
         let observable = !archived && !ephemeral && (source.isEmpty || source == "user")
-        let lookup = ("\(project) · \(title)", observable)
+        let lookup = (title: title, caption: "\(project) · \(title)", observable: observable)
         if threadLookups.count > 512 { threadLookups.removeAll() }
         threadLookups[id] = lookup
         return lookup
@@ -859,6 +862,8 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
         activeReminderIDs = []
         lastReminderState = nil
         feedBuffer.removeAll()
+        watchedTitle = ""
+        nextTitleRefresh = 0
         let root = projectRoot
         let process = Process()
         let output = Pipe()
@@ -954,17 +959,24 @@ final class Box0Probe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,
                     guard text.count <= 160 else { throw FeedError.invalid }
                     summary = text
                 } else { summary = state == 3 ? "请在 Codex 中查看并回答" : "请在 Codex 中检查审批请求" }
-                let nextCaptionKey = "\(sessionID):\(reminderID):\(state):\(watchedCaption):\(summary)"
+                let hasReminder = state == 3 || state == 7
+                if !hasReminder, let watchedThread {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now >= nextTitleRefresh {
+                        // 仅在标题可见时刷新，避免频繁打开本机索引，也能收到聊天改名。
+                        watchedTitle = lookupThread(watchedThread, refresh: true)?.title ?? ""
+                        nextTitleRefresh = now + 5
+                    }
+                }
+                // 槽位 1 用非零提醒 ID 区分摘要，用 ID 0 表示当前会话标题。
+                let content = hasReminder ? summary : watchedTitle
+                let nextCaptionKey = "\(sessionID):\(reminderID):\(state):\(watchedCaption):\(content)"
                 if nextCaptionKey != captionKey {
                     let project = try Box0CaptionMessage.encode(text: watchedCaption, slot: 0,
                         sessionID: sessionID, reminderID: 0)
-                    let prompt: Data?
-                    if state == 3 || state == 7 {
-                        prompt = try Box0CaptionMessage.encode(
-                            text: summary,
-                            slot: 1, sessionID: sessionID, reminderID: reminderID)
-                    } else { prompt = nil }
-                    auxiliaryMessages = [project, prompt, nil, nil]
+                    let detail = try Box0CaptionMessage.encode(text: content, slot: 1,
+                        sessionID: sessionID, reminderID: hasReminder ? reminderID : 0)
+                    auxiliaryMessages = [project, detail, nil, nil]
                     captionKey = nextCaptionKey
                 }
                 if (state == 3 || state == 7) && reminderID != 0 {

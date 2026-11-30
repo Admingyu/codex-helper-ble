@@ -107,7 +107,7 @@ typedef struct {
     lv_obj_t *source_label;
     lv_obj_t *source_value;
     lv_obj_t *reminder_title;
-    lv_obj_t *reminder_header;
+    lv_obj_t *reminder_empty;
     lv_obj_t *reminder_icon_ring;
     lv_obj_t *reminder_icon_bar;
     lv_obj_t *reminder_icon_dot;
@@ -803,9 +803,10 @@ static void create_screens(void)
     ui.token_number.label = ui.token_value;
     ui.token_number.text_motion = &ui.token_value_motion;
 
-    /* Reminder page: an alert card, matching question caption, and read badge. */
-    ui.reminder_header = make_label(ui.screen[2], "提醒", 88, 28, 64, cyan);
+    /* Reminder page: pending alerts take priority over the centered session title. */
+    ui.reminder_empty = make_label(ui.screen[2], "暂无待处理", 16, 116, 208, 0x7bef);
     ui.reminder_card = make_card(ui.screen[2], 16, 72, 208, 112, cyan);
+    lv_obj_set_hidden(ui.reminder_card, true);
     ui.reminder_icon_ring = lv_obj_create(ui.reminder_card);
     lv_obj_remove_style_all(ui.reminder_icon_ring);
     lv_obj_set_pos(ui.reminder_icon_ring, 12, 12);
@@ -815,9 +816,9 @@ static void create_screens(void)
     lv_obj_set_style_border_width(ui.reminder_icon_ring, 2, 0);
     ui.reminder_icon_bar = make_rect(ui.reminder_card, 22, 16, 3, 9, cyan, 1);
     ui.reminder_icon_dot = make_rect(ui.reminder_card, 22, 28, 3, 3, cyan, 1);
-    ui.reminder_title = make_label(ui.reminder_card, "暂无待处理", 42, 12, 154, cyan);
+    ui.reminder_title = make_label(ui.reminder_card, "", 42, 12, 154, cyan);
     lv_obj_set_style_text_align(ui.reminder_title, LV_TEXT_ALIGN_LEFT, 0);
-    ui.reminder_body = make_label(ui.reminder_card, "等待新请求", 12, 48, 184, cyan);
+    ui.reminder_body = make_label(ui.reminder_card, "", 12, 48, 184, cyan);
     lv_obj_set_style_text_align(ui.reminder_body, LV_TEXT_ALIGN_LEFT, 0);
     ui.reminder_read = make_label(ui.screen[2], "", 24, 152, 192, cyan);
     ui.reminder_title_motion = (label_motion_t){ui.reminder_title, 12, 8};
@@ -1085,22 +1086,27 @@ static void update_usage(uint8_t quota, uint32_t tokens, const uint8_t *window,
     ui.last_tokens = tokens;
 }
 
-/* Update the alert card and pulse it when a new request or read state arrives. */
+/* Display active alerts and pulse the card when a request or its read state changes. */
 static void update_reminder(uint8_t state, uint32_t reminder_id, bool read,
                             uint16_t accent)
 {
-    const char *title = state == 3 ? "Codex需要输入" :
-                        state == 7 ? "Codex需要批准" :
-                        state == 6 ? "未确认" : "暂无待处理";
-    const char *body = state == 3 ? (read ? "已读仍待处理" : "请在电脑处理") :
-                       state == 7 ? (read ? "已读仍待处理" : "请在电脑确认") :
-                       state == 6 ? "状态待确认" : "等待新请求";
+    bool active = state == 3 || state == 7;
+    lv_obj_set_hidden(ui.reminder_card, !active);
+    lv_obj_set_hidden(ui.reminder_read, !active);
+    if (!active) {
+        const char *empty = state == 6 ? "状态待确认" : "暂无待处理";
+        if (strcmp(lv_label_get_text(ui.reminder_empty), empty) != 0)
+            lv_label_set_text(ui.reminder_empty, empty);
+        ui.last_reminder_id = 0;
+        ui.reminder_read_state = false;
+        return;
+    }
+    const char *title = state == 3 ? "Codex需要输入" : "Codex需要批准";
+    const char *body = read ? "已读仍待处理" : (state == 3 ? "请在电脑处理" : "请在电脑确认");
     set_label_animated(&ui.reminder_title_motion, title);
     set_label_animated(&ui.reminder_body_motion, body);
-    set_label_animated(&ui.reminder_read_motion,
-                       state == 3 || state == 7 ? (read ? "已读" : "待处理") : "");
+    set_label_animated(&ui.reminder_read_motion, read ? "已读" : "待处理");
     lv_obj_set_style_text_color(ui.reminder_title, ui_color(accent), 0);
-    lv_obj_set_style_text_color(ui.reminder_header, ui_color(accent), 0);
     lv_obj_set_style_text_color(ui.reminder_body, ui_color(accent), 0);
     lv_obj_set_style_text_color(ui.reminder_read, ui_color(accent), 0);
     lv_obj_set_style_border_color(ui.reminder_card, ui_color(accent), 0);
@@ -1112,23 +1118,32 @@ static void update_reminder(uint8_t state, uint32_t reminder_id, bool read,
     ui.reminder_read_state = read;
 }
 
-/* Animate window changes on captions without redrawing the rest of the page. */
+/* Route the session-scoped detail to the center title or the matching active alert. */
 static void update_captions(const uint8_t captions[2][426], uint32_t session_id,
                             uint32_t reminder_id, uint8_t state, uint16_t accent)
 {
     uint16_t background = 0x0843;
+    bool active = state == 3 || state == 7;
     uint32_t project_session = (uint32_t)captions[0][2] | ((uint32_t)captions[0][3] << 8)
         | ((uint32_t)captions[0][4] << 16) | ((uint32_t)captions[0][5] << 24);
-    bool project_visible = captions[0][0] == 2 && project_session == session_id;
+    bool project_visible = captions[0][0] == 2 && session_id != 0 && project_session == session_id;
     update_caption(&ui.captions[0], captions[0], project_visible, accent, background);
+    lv_obj_set_hidden(ui.captions[0].images[1], !project_visible || !active);
     uint32_t caption_session = (uint32_t)captions[1][2] | ((uint32_t)captions[1][3] << 8)
         | ((uint32_t)captions[1][4] << 16) | ((uint32_t)captions[1][5] << 24);
     uint32_t caption_reminder = (uint32_t)captions[1][6] | ((uint32_t)captions[1][7] << 8)
         | ((uint32_t)captions[1][8] << 16) | ((uint32_t)captions[1][9] << 24);
-    bool reminder_visible = ui.page == 2 && captions[1][0] == 2
-        && caption_session == session_id && caption_reminder != 0
-        && caption_reminder == reminder_id && (state == 3 || state == 7);
-    update_caption(&ui.captions[1], captions[1], reminder_visible, accent, background);
+    bool matches_session = captions[1][0] == 2 && session_id != 0 && caption_session == session_id;
+    bool title_visible = false;
+    if (!active && matches_session && caption_reminder == 0) {
+        /* An all-clear bitmap explicitly replaces a previous title when the index has no text. */
+        for (unsigned i = 10; i < 426 && !title_visible; ++i)
+            title_visible = captions[1][i] != 0;
+    }
+    bool summary_visible = active && matches_session && caption_reminder != 0 && caption_reminder == reminder_id;
+    lv_obj_set_hidden(ui.reminder_empty, active || title_visible);
+    lv_obj_set_y(ui.captions[1].images[0], active ? 190 : 119);
+    update_caption(&ui.captions[1], captions[1], title_visible || summary_visible, accent, background);
 }
 
 /* Push a newly selected status, quota, and reminder model into LVGL widgets. */
